@@ -3,9 +3,9 @@ project:
   title:        "PWM Controller"
   author:       "Justin Ong"
   discord:      "justinong"
-  description:  "SPI PWM Controller"
+  description:  "Eight-channel reference-clock SPI fractional PWM controller"
   language:     "Verilog"
-  clock_hz:     0       # Clock frequency in Hz (or 0 if not applicable)
+  clock_hz:     50000000 # Reference-clock timing target; silicon limit uncharacterised
 
   # How many tiles your design occupies? A single tile is about 340x160 uM.
   tiles: "1x1"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 3x4 or 4x4
@@ -18,36 +18,38 @@ project:
   # Don't forget to also update `PROJECT_SOURCES` in test/Makefile.
   source_files:
     - "project.v"
+    - "spi_slave.v"
+    - "pwm_core.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: ""
-  ui[1]: ""
-  ui[2]: ""
-  ui[3]: ""
+  ui[0]: "SPI_SCLK"
+  ui[1]: "SPI_MOSI"
+  ui[2]: "SPI_CS_N"
+  ui[3]: "FORCE_BYPASS"
   ui[4]: ""
   ui[5]: ""
   ui[6]: ""
   ui[7]: ""
 
   # Outputs
-  uo[0]: ""
-  uo[1]: ""
-  uo[2]: ""
-  uo[3]: ""
-  uo[4]: ""
-  uo[5]: ""
-  uo[6]: ""
-  uo[7]: ""
+  uo[0]: "PWM0"
+  uo[1]: "PWM1"
+  uo[2]: "PWM2"
+  uo[3]: "PWM3"
+  uo[4]: "PWM4"
+  uo[5]: "PWM5"
+  uo[6]: "PWM6"
+  uo[7]: "PWM7"
 
   # Bidirectional pins
-  uio[0]: ""
-  uio[1]: ""
-  uio[2]: ""
-  uio[3]: ""
-  uio[4]: ""
+  uio[0]: "SPI_MISO"
+  uio[1]: "PLL_LOCKED (0)"
+  uio[2]: "CLK_MONITOR"
+  uio[3]: "COMMIT_PENDING"
+  uio[4]: "PLL_FAULT (0)"
   uio[5]: ""
   uio[6]: ""
   uio[7]: ""
