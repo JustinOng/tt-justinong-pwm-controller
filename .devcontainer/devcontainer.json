@@ -12,9 +12,6 @@
     "source=/home/justin/.omp,target=/home/vscode/.omp,type=bind",
     "source=${localWorkspaceFolder}/.git,target=/workspace/.git,type=bind,readonly"
   ],
-  "runArgs": [
-    "--memory=10GB"
-  ],
   "customizations": {
     "vscode": {
       "settings": {
