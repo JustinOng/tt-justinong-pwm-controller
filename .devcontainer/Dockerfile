@@ -26,3 +26,8 @@ RUN umask 022 && \
 
 # Install LibreLane
 RUN /ttsetup/venv/bin/pip install librelane==2.4.2
+
+ARG OMP_VERSION=v19.1.1
+
+RUN wget -O /usr/local/bin/omp \
+    https://github.com/can1357/oh-my-pi/releases/download/${OMP_VERSION}/omp-linux-x64 && chmod +x /usr/local/bin/omp
