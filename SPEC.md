@@ -11,6 +11,17 @@
 
 Revision 0.3 resolves lifecycle, clock-control and SPI timing ambiguities using host-enforced configuration constraints, shared reset/transfer logic and no channel phase-offset hardware.
 
+## Current implementation profile
+
+The original eight-channel objectives and target tables below are historical
+design goals, not a guarantee that every profile fits a tile. The current RTL
+supports `NUM_CHANNELS=1..8`; the production 1×1 profile is
+`NUM_CHANNELS=2`, `PWM_WIDTH=16`, and `FRAC_WIDTH=4`, with 50 MHz all-corner
+extracted timing closure on the reference clock. Signoff results are in README.md.
+Where requirements below describe eight active channels, apply them to all
+implemented channels; eight-channel acceptance applies only if that profile
+is selected and physically fits.
+
 ---
 
 # 1. Project objectives
@@ -172,14 +183,14 @@ The SPI controller shall remain operational independently of the PLL.
 
 | Pin | Signal |
 |---|---|
-| `uo_out[0]` | PWM channel 0 |
-| `uo_out[1]` | PWM channel 1 |
-| `uo_out[2]` | PWM channel 2 |
-| `uo_out[3]` | PWM channel 3 |
-| `uo_out[4]` | PWM channel 4 |
-| `uo_out[5]` | PWM channel 5 |
-| `uo_out[6]` | PWM channel 6 |
-| `uo_out[7]` | PWM channel 7 |
+| `uo_out[0]` | PWM channel 0, if implemented; otherwise zero |
+| `uo_out[1]` | PWM channel 1, if implemented; otherwise zero |
+| `uo_out[2]` | PWM channel 2, if implemented; otherwise zero |
+| `uo_out[3]` | PWM channel 3, if implemented; otherwise zero |
+| `uo_out[4]` | PWM channel 4, if implemented; otherwise zero |
+| `uo_out[5]` | PWM channel 5, if implemented; otherwise zero |
+| `uo_out[6]` | PWM channel 6, if implemented; otherwise zero |
+| `uo_out[7]` | PWM channel 7, if implemented; otherwise zero |
 
 ## 4.4 Bidirectional pins
 
@@ -213,9 +224,9 @@ The PWM core shall be parameterised using the following constants:
 ```verilog
 parameter PWM_WIDTH       = 16;
 parameter FRAC_WIDTH      = 4;
-parameter NUM_CHANNELS    = 8;
-parameter MAX_PLL_MULT    = 3;
-parameter ENABLE_PLL      = 1;
+parameter NUM_CHANNELS    = 2; // Default 1x1 production profile
+parameter MAX_PLL_MULT    = 0;
+parameter ENABLE_PLL      = 0;
 parameter ENABLE_TICK_DIV = 1;
 ```
 
@@ -225,13 +236,13 @@ The combined integer and fractional duty-cycle width shall not exceed the 32-bit
 
 The implementation shall support reduced counter and fractional widths without changing the external SPI protocol.
 
-Legal synthesis parameters shall be `1 <= PWM_WIDTH <= 32`, `0 <= FRAC_WIDTH <= 8`, `PWM_WIDTH + FRAC_WIDTH <= 32`, and `NUM_CHANNELS = 8`. `ENABLE_PLL` and `ENABLE_TICK_DIV` shall each be zero or one. With PLL hardware enabled, `1 <= MAX_PLL_MULT <= 4`; without it, `MAX_PLL_MULT = 0`. Production acceptance still requires the minimum widths in Section 23.
+Legal synthesis parameters shall be `1 <= PWM_WIDTH <= 32`, `0 <= FRAC_WIDTH <= 8`, `PWM_WIDTH + FRAC_WIDTH <= 32`, and `1 <= NUM_CHANNELS <= 8`. `ENABLE_PLL` and `ENABLE_TICK_DIV` shall each be zero or one. With PLL hardware enabled, `1 <= MAX_PLL_MULT <= 4`; without it, `MAX_PLL_MULT = 0`. Production acceptance still requires the minimum widths in Section 23.
 
-With `FRAC_WIDTH=0`, the dither counter and fractional logic shall be omitted and only depth zero shall be used. The period reset value shall be `min(255, 2^PWM_WIDTH - 1)`. No variable-channel-count hardware is required.
+With `FRAC_WIDTH=0`, the dither counter and fractional logic shall be omitted and only depth zero shall be used. The period reset value shall be `min(255, 2^PWM_WIDTH - 1)`. Channel banks shall contain `NUM_CHANNELS` entries; this parameter does not change the SPI register map.
 
 ## 5.2 Global counter
 
-A single unsigned global PWM counter shall be shared by all eight channels.
+A single unsigned global PWM counter shall be shared by all implemented channels.
 
 ```verilog
 reg [PWM_WIDTH-1:0] pwm_counter;
@@ -280,7 +291,7 @@ reg [PWM_WIDTH-1:0] period_active;
 
 The active period shall only change at a global counter rollover or when starting PWM generation from the stopped state.
 
-All eight channels shall share the same PWM frequency.
+All implemented channels shall share the same PWM frequency.
 
 # 6. Channel architecture
 
@@ -289,9 +300,9 @@ All eight channels shall share the same PWM frequency.
 Each channel shall contain an active and shadow duty-cycle register.
 
 ```verilog
-reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_shadow [0:7];
+reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_shadow [0:NUM_CHANNELS-1];
 
-reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_active [0:7];
+reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_active [0:NUM_CHANNELS-1];
 ```
 
 The shadow register shall contain the next requested brightness value.
@@ -381,7 +392,7 @@ Fractional PWM shall also support average pulse widths below one physical PWM ti
 
 ## 7.2 Shared global dither counter
 
-A single global dither counter shall be shared by all eight channels.
+A single global dither counter shall be shared by all implemented channels.
 
 ```verilog
 reg [FRAC_WIDTH-1:0] dither_counter;
@@ -580,11 +591,11 @@ Adjacent full-duty PWM periods shall not contain low-going glitches at rollover.
 
 # 9. Atomic configuration updates
 
-The controller shall support simultaneous updates across all eight channels.
+The controller shall support simultaneous updates across all implemented channels.
 
 The following configuration shall be double-buffered:
 
-- Eight duty-cycle values.
+- One duty-cycle value per implemented channel.
 - Global PWM period.
 - Dithering depth.
 - Full-duty override mask.
@@ -1009,6 +1020,8 @@ Read data shall be captured after decoding the command header and returned durin
 | `0x16` | `DUTY_SHADOW_6` | RW | Zero |
 | `0x17` | `DUTY_SHADOW_7` | RW | Zero |
 
+For `NUM_CHANNELS=N`, only duty addresses `0x10` through `0x10+N-1` are implemented. Addresses in the remaining portion of `0x10–0x17` read zero and ignore writes. `FULL_DUTY_SHADOW` bits at indices `N..7` are ignored, and `uo_out[N..7]` are zero. `CAPABILITIES[13:10]` reports `N` for host discovery. `DEVICE_ID` remains `0x50574D38` for every channel count.
+
 Undefined register addresses shall read as zero.
 
 ## 14.0 Host validity contract
@@ -1105,9 +1118,9 @@ All values representable by the implemented counter width shall be supported.
 
 Address: `0x05`
 
-Bits 7:0 correspond to PWM channels 7:0.
+Bits 7:0 correspond to PWM channels 7:0. Bits for channels not implemented by the selected `NUM_CHANNELS` value shall be ignored.
 
-Setting a bit shall force the corresponding channel to continuously high output after the next configuration commit.
+Setting an implemented channel bit shall force that channel to continuously high output after the next configuration commit.
 
 ## 14.6 `CAPABILITIES`
 
@@ -1124,7 +1137,7 @@ Address: `0x06`
 | 19 | Channel dither phase offsets implemented |
 | 31:20 | Reserved |
 
-This register shall allow host software to discover the actual fabricated hardware capabilities.
+This register shall allow host software to discover the actual fabricated hardware capabilities. The channel count field reports `NUM_CHANNELS`, allowing the host to discover which duty registers and outputs are implemented.
 
 ## 14.7 `DITHER_CONFIG_SHADOW`
 
@@ -1162,6 +1175,8 @@ The host shall write this register only while `RUNNING=0`, `COMMIT_PENDING=0` an
 ## 14.9 Duty-cycle registers
 
 Addresses: `0x10–0x17`
+
+Only addresses `0x10` through `0x10+NUM_CHANNELS-1` are implemented. Absent-channel addresses read zero and ignore writes.
 
 The duty-cycle registers shall use the fixed-point representation defined in Section 6.
 
@@ -1593,7 +1608,7 @@ The final supported PWM clock frequency and PLL operating range shall be determi
 
 The controller shall provide:
 
-- Eight independent PWM channels.
+- One through eight independent PWM channels, as reported by `CAPABILITIES`; acceptance uses the channel count of the selected implementation profile.
 - At least a 12-bit physical PWM counter.
 - At least three fractional duty bits.
 - Shared global PWM and dither counters.
@@ -1602,13 +1617,13 @@ The controller shall provide:
 - SPI control and readback.
 - Reliable reference-clock PWM operation.
 - Hardware and software clock bypass.
-- One-tile GF180 physical implementation.
+- One-tile GF180 physical implementation for the selected profile; fit is not claimed until final GDS is available.
 
 The integrated PLL may remain experimental, provided its failure cannot interfere with the minimum acceptable functionality.
 
 ## 23.2 Target implementation
 
-The target implementation shall provide:
+The following eight-channel target preserves the original project objective. It is not a claim that the eight-channel profile fits a 1×1 tile; the current provisional 1×1 physical-build profile uses four channels.
 
 ```text
 PWM channels:          8

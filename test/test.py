@@ -14,6 +14,7 @@ class Device:
     def __init__(self, dut):
         self.dut = dut
         self.ui = 4
+        self.channels = 0
 
     def pins(self):
         self.dut.ui_in.value = self.ui
@@ -66,7 +67,6 @@ class Device:
         for channel, duty in enumerate(duties):
             await self.write(0x10 + channel, duty)
 
-
 async def setup(dut):
     dut.ena.value = 1
     dut.rst_n.value = 0
@@ -82,10 +82,29 @@ async def setup(dut):
     caps = await device.read(6)
     device.width = caps & 63
     device.frac = (caps >> 6) & 15
+    device.channels = (caps >> 10) & 15
     device.divider = bool(caps & (1 << 18))
-    assert caps == (device.width | (device.frac << 6) | (8 << 10)
+    assert 1 <= device.channels <= 8
+    assert caps == (device.width | (device.frac << 6)
+                    | (device.channels << 10)
                     | (int(device.divider) << 18))
     return device
+
+
+def make_duties(dev):
+    fraction_mask = (1 << dev.frac) - 1
+    max_integer = (1 << dev.width) - 1
+    duties = [0] * dev.channels
+    if dev.channels >= 2:
+        duties[0] = (max_integer << dev.frac) | fraction_mask
+    if dev.channels >= 3:
+        duties[1] = min(1, fraction_mask)
+    if dev.channels >= 4:
+        duties[2] = fraction_mask // 2
+    if dev.channels >= 5:
+        duties[3] = (1 << dev.frac) | (fraction_mask // 3)
+    duties[-1] = 1 << dev.frac
+    return duties
 
 
 async def capture(dut, samples):
@@ -94,6 +113,12 @@ async def capture(dut, samples):
         await Timer(1, unit="ns")
         samples.append(int(dut.uo_out.value))
 
+
+async def capture_with_pending(dut, samples):
+    while True:
+        await RisingEdge(dut.clk)
+        await Timer(1, unit="ns")
+        samples.append((int(dut.uo_out.value), (int(dut.uio_out.value) >> 3) & 1))
 
 def expected(config, frac_width, elapsed, exponent=0, phase_offset=0):
     period, depth, duties, full = config
@@ -114,7 +139,8 @@ def expected(config, frac_width, elapsed, exponent=0, phase_offset=0):
 
 
 def check_stream(samples, config, frac, exponent=0, phase_offset=0):
-    for elapsed, actual in enumerate(samples):
+    for elapsed, sample in enumerate(samples):
+        actual = sample[0] if isinstance(sample, tuple) else sample
         want = expected(config, frac, elapsed, exponent, phase_offset)
         assert actual == want, (
             f"cycle={elapsed} got={actual:#04x} expected={want:#04x} "
@@ -141,8 +167,12 @@ async def spi_registers_and_reset(dut):
     await dev.write(4, value)
     assert await dev.read(4) == value
     mask = (1 << (dev.width + dev.frac)) - 1
-    await dev.write(0x10, 0xFFFFFFFF)
-    assert await dev.read(0x10) == mask
+    last_address = 0x10 + dev.channels - 1
+    await dev.write(last_address, 0xFFFFFFFF)
+    assert await dev.read(last_address) == mask
+    for channel in range(dev.channels, 8):
+        await dev.write(0x10 + channel, 0xFFFFFFFF)
+        assert await dev.read(0x10 + channel) == 0
     await dev.write(3, 0x11)
     for _ in range(3):
         await RisingEdge(dut.clk)
@@ -176,29 +206,40 @@ async def pwm_dither_and_tick_lengths(dut):
     dev = await setup(dut)
     f = dev.frac
     period = min(8, 1 << dev.width)
-    max_integer = (1 << dev.width) - 1
-    fraction_mask = (1 << f) - 1
-    duties = [0, min(1, fraction_mask), fraction_mask // 2,
-              (1 << f) | (fraction_mask // 3),
-              (max_integer << f) | fraction_mask, 0, 1 << f, 1 << f]
+    duties = make_duties(dev)
+    duty_sets = [duties]
+    if dev.channels >= 2:
+        fractional = [0] * dev.channels
+        fraction_mask = (1 << f) - 1
+        fractional[0] = min(1, fraction_mask)
+        fractional[-1] = 1 << f
+        duty_sets.append(fractional)
+        if f >= 2:
+            for fraction in (1 << (f - 2), fraction_mask):
+                configured = [0] * dev.channels
+                configured[0] = (1 << f) | fraction
+                configured[-1] = 1 << f
+                duty_sets.append(configured)
     cases = [(depth, 0) for depth in range(f + 1)]
     if dev.divider:
         cases += [(f, exponent) for exponent in range(1, 8)]
-    for depth, exponent in cases:
-        config = (period, depth, duties, 0x20)
-        await dev.configure(config, exponent)
-        samples = []
-        worker = cocotb.start_soon(capture(dut, samples))
-        await dev.write(2, 1)
-        count = period * (1 << depth) * (1 << exponent)
-        await cycles(count + 8)
-        worker.cancel()
-        # Channel7 is a one-tick marker; its first high is the START boundary.
-        first = next(i for i, value in enumerate(samples) if value & 0x80)
-        check_stream(samples[first:first + count], config, f, exponent)
-        assert len(samples[first:first + count]) == count
-        assert await dev.read(1) == 5
-        await dev.stop()
+    for active_duties in duty_sets:
+        for depth, exponent in cases:
+            config = (period, depth, active_duties, 0)
+            await dev.configure(config, exponent)
+            samples = []
+            worker = cocotb.start_soon(capture(dut, samples))
+            await dev.write(2, 1)
+            count = period * (1 << depth) * (1 << exponent)
+            await cycles(count + 8)
+            worker.cancel()
+            # The last implemented channel is the one-tick START marker.
+            marker = 1 << (dev.channels - 1)
+            first = next(i for i, value in enumerate(samples) if value & marker)
+            check_stream(samples[first:first + count], config, f, exponent)
+            assert len(samples[first:first + count]) == count
+            assert await dev.read(1) == 5
+            await dev.stop()
     # A one-tick period exercises saturation at every boundary.
     config = (1, f, duties, 0)
     await dev.configure(config)
@@ -207,7 +248,8 @@ async def pwm_dither_and_tick_lengths(dut):
     await dev.write(2, 1)
     await cycles((1 << f) + 8)
     worker.cancel()
-    first = next(i for i, value in enumerate(samples) if value & 0x80)
+    marker = 1 << (dev.channels - 1)
+    first = next(i for i, value in enumerate(samples) if value & marker)
     check_stream(samples[first:], config, f)
     await dev.stop()
     # Exercise the terminal rollover itself, not merely duties above a small P.
@@ -219,7 +261,8 @@ async def pwm_dither_and_tick_lengths(dut):
         await dev.write(2, 1)
         await cycles(2 * config[0] + 8)
         worker.cancel()
-        first = next(i for i, value in enumerate(samples) if value & 0x80)
+        marker = 1 << (dev.channels - 1)
+        first = next(i for i, value in enumerate(samples) if value & marker)
         check_stream(samples[first:], config, f)
         await dev.stop()
 
@@ -229,31 +272,42 @@ async def atomic_commit_and_phase_continuity(dut):
     dev = await setup(dut)
     f = dev.frac
     period = min(256, 1 << dev.width)
-    old = (period, f, [0, min(1, (1 << f) - 1), 0, 0, 0, 0, 0, 1 << f], 0)
-    new = (max(1, period - 1), max(0, f - 1),
-           [0, (1 << f) | ((1 << f) - 1), 1 << f, 0, 0, 0, 0, 1 << f], 1)
+    old_duties = [0] * dev.channels
+    new_duties = [0] * dev.channels
+    marker_channel = dev.channels - 1
+    old_duties[marker_channel] = 1 << f
+    new_duties[marker_channel] = 1 << f
+    if dev.channels >= 2:
+        fraction = (1 << max(0, f - 2)) if f else 0
+        old_duties[0] = (1 << f) | fraction
+        new_duties[0] = (1 << f) | ((1 << f) - 1)
+    old = (period, f, old_duties, 0)
+    new = (max(1, period - 1), max(0, f - 1), new_duties, 0)
     await dev.configure(old)
     samples = []
-    worker = cocotb.start_soon(capture(dut, samples))
+    worker = cocotb.start_soon(capture_with_pending(dut, samples))
     await dev.write(2, 1)
     assert await dev.read(1) == 5
-    # These writes cross many PWM boundaries, but active outputs must not change.
+    # Writes change only shadow state until the boundary commit.
     await dev.write(4, new[0] - 1)
     await dev.write(7, new[1])
     await dev.write(5, new[3])
     for channel, duty in enumerate(new[2]):
         await dev.write(0x10 + channel, duty)
-    await cycles(period + 8)
-    assert not int(dut.uo_out.value) & 1
     await dev.write(2, 4)
-    await cycles(period + new[0] * max(4, 1 << new[1]) + 8)
+    await cycles(period * 2 + new[0] * max(4, 1 << new[1]) + 8)
     worker.cancel()
-    first = next(i for i, value in enumerate(samples) if value & 0x80)
-    changed = next(i for i, value in enumerate(samples) if value & 1)
-    old_cycles = changed - first
+    marker = 1 << marker_channel
+    first = next(i for i, sample in enumerate(samples)
+                 if not sample[1] and sample[0] & marker)
+    pending = next(i for i in range(first, len(samples)) if samples[i][1])
+    applied = next(i for i in range(pending + 1, len(samples))
+                   if not samples[i][1])
+    old_cycles = applied - first
     assert old_cycles > 0 and old_cycles % period == 0
-    check_stream(samples[first:changed], old, f)
-    check_stream(samples[changed:], new, f, phase_offset=old_cycles // period)
+    check_stream([sample[0] for sample in samples[first:applied]], old, f)
+    check_stream([sample[0] for sample in samples[applied:]], new, f,
+                 phase_offset=old_cycles // period)
     assert await dev.read(1) == 5
     await dev.stop()
 
@@ -263,10 +317,11 @@ async def cancellation_bypass_and_disable(dut):
     dev = await setup(dut)
     period = min(65536, 1 << dev.width)
     exponent = 7 if dev.divider else 0
-    config = (period, dev.frac, [0] * 8, 255)
+    output_mask = (1 << dev.channels) - 1
+    config = (period, dev.frac, [0] * dev.channels, output_mask)
     await dev.configure(config, exponent)
     await dev.write(2, 1)
-    assert int(dut.uo_out.value) == 255
+    assert int(dut.uo_out.value) == output_mask
     await dev.write(5, 0)
     await dev.write(2, 4)
     if period * (1 << exponent) > 4096:
@@ -275,16 +330,16 @@ async def cancellation_bypass_and_disable(dut):
     assert await dev.read(5) == 0
     await dev.write(2, 1)
     assert int(dut.uo_out.value) == 0
-    await dev.write(5, 255)
+    await dev.write(5, output_mask)
     await dev.write(2, 4)
     dev.ui |= 8
     dev.pins()
     await cycles(8)
     assert int(dut.uo_out.value) == 0
     assert await dev.read(1) == 0x84
-    assert await dev.read(5) == 255
+    assert await dev.read(5) == output_mask
     await dev.write(2, 1)
-    assert int(dut.uo_out.value) == 255
+    assert int(dut.uo_out.value) == output_mask
     assert await dev.read(1) == 0x85
     await dev.write(5, 0)
     await dev.write(2, 4)

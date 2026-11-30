@@ -1,10 +1,12 @@
 ## How it works
 
-Eight edge-aligned, registered PWM channels share a reference-clock counter.
-The default implementation has a 16-bit integer duty and four fractional bits.
-One shared bit-reversed dither phase distributes fractional extra ticks across
-periods. Depth zero ignores the fractional bits; reduced depths use their most
-significant bits. Gamma correction belongs on the host.
+The controller supports a parameterized channel count from one through eight.
+The default physical-build profile for the 1×1 tile has two channels,
+with a 16-bit integer duty and four fractional bits.
+One shared bit-reversed dither phase distributes
+fractional extra ticks across periods. Depth zero ignores
+the fractional bits; reduced depths use their most significant bits. Gamma
+correction belongs on the host.
 
 `PERIOD_TOP + 1` ticks form a period. A tick lasts `2^TICK_DIV_EXP`
 reference-clock cycles. Duty values are fixed-point tick counts, not fractions
@@ -23,7 +25,8 @@ fault read zero, bypass reads one. The only legal CLOCK_CONFIG values are
 A new FORCE_BYPASS assertion stops PWM, cancels a transfer, and retains
 shadows. After recovery, START works even while FORCE_BYPASS remains high.
 The monitor exposes raw `clk` when enabled and is low during reset/recovery.
-It is diagnostic, not a glitch-free clock output.
+Monitor-enable changes take effect on the next reference-clock edge after
+the configuration register updates. It is diagnostic, not a glitch-free clock output.
 
 ### Pins
 
@@ -32,7 +35,7 @@ It is diagnostic, not a glitch-free clock output.
 | `clk`, `rst_n`, `ena` | Reference clock, active-low reset, project enable |
 | `ui_in[0:3]` | SPI SCLK, MOSI, CS_N, FORCE_BYPASS |
 | `ui_in[7:4]` | Reserved; tie low |
-| `uo_out[7:0]` | PWM channels 7 through 0 |
+| `uo_out[7:0]` | PWM channels 7 through 0; unimplemented upper outputs are zero |
 | `uio[0]` | MISO; high-impedance when deselected/reset/disabled |
 | `uio[1]` | PLL locked (zero) |
 | `uio[2]` | Clock monitor |
@@ -54,10 +57,12 @@ edge, and inactive time must each be at least four cycles. Hold CS_N high
 during reset/disable and for at least four cycles after release.
 
 The register map and host validity rules are in SPEC.md, Sections 13–14.
-DEVICE_ID is `0x50574D38`. CAPABILITIES reports the compiled widths, eight
-channels, optional tick division, and no PLL or channel offsets.
-Undefined and write-only registers read zero; upper unused duty bits are
-ignored on writes and read zero. Host software must enforce all other
+`DEVICE_ID` is `0x50574D38` for every channel-count profile. CAPABILITIES
+reports the compiled channel count (discoverable by host software), widths,
+optional tick division, and no PLL or channel offsets. Duty registers for
+absent channels read zero and ignore writes; full-duty mask bits for absent
+channels are ignored. Unused upper outputs are zero. Upper unused duty bits
+are ignored on writes and read zero. Host software must enforce all other
 value ranges, reserved bits and command sequencing.
 
 Example startup (addresses and data in hexadecimal):
@@ -77,7 +82,10 @@ At 20 MHz, the example produces 4 kHz PWM with a 50 ns minimum tick.
 These are arithmetic settings, not characterised silicon limits.
 
 Run `make -C test` after installing `test/requirements.txt` and Icarus Verilog.
-No physical timing, tile-fit or post-silicon optical claims are made.
+See the README physical-validation section for the generated GDS and signoff
+results. The two-channel 16+4-bit profile closes 50 MHz extracted timing across
+all nine PVT/RC corners under the supplied macro constraints.
+Post-silicon optical performance remains uncharacterized.
 
 ## External hardware
 

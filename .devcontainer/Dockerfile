@@ -24,8 +24,8 @@ RUN umask 022 && \
     tar zxf - -C /usr/local --strip-components=1 && \
     chmod 755 /usr/local/bin
 
-# Install LibreLane
-RUN /ttsetup/venv/bin/pip install librelane==2.4.2
+# Match the CI/signoff version, including all-corner STA hooks.
+RUN /ttsetup/venv/bin/pip install librelane==3.0.14
 
 ARG OMP_VERSION=v19.1.1
 

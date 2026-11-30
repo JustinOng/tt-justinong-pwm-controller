@@ -6,6 +6,7 @@
 */
 module tb #(
     parameter PWM_WIDTH = 16,
+    parameter NUM_CHANNELS = 2,
     parameter FRAC_WIDTH = 4,
     parameter ENABLE_TICK_DIV = 1
 ) ();
@@ -36,6 +37,7 @@ module tb #(
   #(
       .PWM_WIDTH(PWM_WIDTH),
       .FRAC_WIDTH(FRAC_WIDTH),
+      .NUM_CHANNELS(NUM_CHANNELS),
       .ENABLE_TICK_DIV(ENABLE_TICK_DIV)
   )
 `endif

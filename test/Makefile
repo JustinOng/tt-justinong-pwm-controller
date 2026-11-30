@@ -8,21 +8,23 @@ TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(CURDIR)/../src
 PROJECT_SOURCES = project.v spi_slave.v pwm_core.v
 PWM_WIDTH ?= 16
+NUM_CHANNELS ?= 2
 FRAC_WIDTH ?= 4
 ENABLE_TICK_DIV ?= 1
 
 ifneq ($(GATES),yes)
 
 # RTL simulation:
-SIM_BUILD = sim_build/rtl-w$(PWM_WIDTH)-f$(FRAC_WIDTH)-d$(ENABLE_TICK_DIV)
+SIM_BUILD = sim_build/rtl-w$(PWM_WIDTH)-f$(FRAC_WIDTH)-n$(NUM_CHANNELS)-d$(ENABLE_TICK_DIV)
 VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
 COMPILE_ARGS += -Ptb.PWM_WIDTH=$(PWM_WIDTH) -Ptb.FRAC_WIDTH=$(FRAC_WIDTH)
+COMPILE_ARGS += -Ptb.NUM_CHANNELS=$(NUM_CHANNELS)
 COMPILE_ARGS += -Ptb.ENABLE_TICK_DIV=$(ENABLE_TICK_DIV)
 
 else
 
 # Gate level simulation:
-SIM_BUILD				= sim_build/gl
+SIM_BUILD = sim_build/gl-n$(NUM_CHANNELS)
 COMPILE_ARGS    += -DGL_TEST
 COMPILE_ARGS    += -DFUNCTIONAL
 COMPILE_ARGS    += -DUSE_POWER_PINS

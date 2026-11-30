@@ -3,9 +3,9 @@ project:
   title:        "PWM Controller"
   author:       "Justin Ong"
   discord:      "justinong"
-  description:  "Eight-channel reference-clock SPI fractional PWM controller"
+  description:  "Two-channel reference-clock SPI fractional PWM controller; configurable for 1–8 channels"
   language:     "Verilog"
-  clock_hz:     50000000 # Reference-clock timing target; silicon limit uncharacterised
+  clock_hz:     50000000 # All-corner timing target
 
   # How many tiles your design occupies? A single tile is about 340x160 uM.
   tiles: "1x1"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 3x4 or 4x4
@@ -37,12 +37,12 @@ pinout:
   # Outputs
   uo[0]: "PWM0"
   uo[1]: "PWM1"
-  uo[2]: "PWM2"
-  uo[3]: "PWM3"
-  uo[4]: "PWM4"
-  uo[5]: "PWM5"
-  uo[6]: "PWM6"
-  uo[7]: "PWM7"
+  uo[2]: ""
+  uo[3]: ""
+  uo[4]: ""
+  uo[5]: ""
+  uo[6]: ""
+  uo[7]: ""
 
   # Bidirectional pins
   uio[0]: "SPI_MISO"
