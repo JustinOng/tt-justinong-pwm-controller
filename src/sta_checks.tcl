@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # LibreLane sources this after loading each corner's constraints and parasitics.
+source [file join [file dirname [info script]] clock_corners.tcl]
 puts "%OL_CREATE_REPORT clock_checks.rpt"
 report_pulse_width_checks -corner $corner_name
 set checks {-min_pulse_width min_pulse_width -min_period min_period}

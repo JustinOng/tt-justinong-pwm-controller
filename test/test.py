@@ -6,8 +6,11 @@ from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
 
 
+REF_PERIOD_NS = 20
+
+
 async def cycles(count):
-    await Timer(10 * count, unit="ns")
+    await Timer(REF_PERIOD_NS * count, unit="ns")
 
 
 class Device:
@@ -53,6 +56,14 @@ class Device:
     async def read(self, address):
         return await self.transfer(address, read=True)
 
+    async def start(self):
+        await self.write(2, 1)
+        for _ in range(8):
+            status = await self.read(1)
+            if status & 1 and not status & 8:
+                return
+        raise AssertionError("START acknowledgement did not return")
+
     async def stop(self):
         await self.write(2, 2)
         assert int(self.dut.uo_out.value) == 0
@@ -67,12 +78,14 @@ class Device:
         for channel, duty in enumerate(duties):
             await self.write(0x10 + channel, duty)
 
-async def setup(dut):
+async def setup(dut, period_ns=20):
+    global REF_PERIOD_NS
+    REF_PERIOD_NS = period_ns
     dut.ena.value = 1
     dut.rst_n.value = 0
     dut.ui_in.value = 4
     dut.uio_in.value = 0
-    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    cocotb.start_soon(Clock(dut.clk, period_ns, unit="ns").start())
     await Timer(1, unit="ns")
     await cycles(8)
     assert int(dut.uo_out.value) == 0
@@ -84,10 +97,12 @@ async def setup(dut):
     device.frac = (caps >> 6) & 15
     device.channels = (caps >> 10) & 15
     device.divider = bool(caps & (1 << 18))
+    device.pll = bool(caps & (1 << 17))
+    device.max_mult = (caps >> 14) & 7
     assert 1 <= device.channels <= 8
     assert caps == (device.width | (device.frac << 6)
-                    | (device.channels << 10)
-                    | (int(device.divider) << 18))
+                    | (device.channels << 10) | (device.max_mult << 14)
+                    | (int(device.pll) << 17) | (int(device.divider) << 18))
     return device
 
 
@@ -174,6 +189,7 @@ async def spi_registers_and_reset(dut):
         await dev.write(0x10 + channel, 0xFFFFFFFF)
         assert await dev.read(0x10 + channel) == 0
     await dev.write(3, 0x11)
+    assert not (await dev.read(1)) & 0x40
     for _ in range(3):
         await RisingEdge(dut.clk)
         await Timer(1, unit="ns")
@@ -208,6 +224,10 @@ async def pwm_dither_and_tick_lengths(dut):
     period = min(8, 1 << dev.width)
     duties = make_duties(dev)
     duty_sets = [duties]
+    if dev.channels == 1 and f:
+        # With no spare marker output, retain an integer tick as the phase-zero
+        # marker while exercising each fractional duty on the sole channel.
+        duty_sets += [[(1 << f) | fraction] for fraction in range(1, 1 << f)]
     if dev.channels >= 2:
         fractional = [0] * dev.channels
         fraction_mask = (1 << f) - 1
@@ -229,7 +249,7 @@ async def pwm_dither_and_tick_lengths(dut):
             await dev.configure(config, exponent)
             samples = []
             worker = cocotb.start_soon(capture(dut, samples))
-            await dev.write(2, 1)
+            await dev.start()
             count = period * (1 << depth) * (1 << exponent)
             await cycles(count + 8)
             worker.cancel()
@@ -240,12 +260,29 @@ async def pwm_dither_and_tick_lengths(dut):
             assert len(samples[first:first + count]) == count
             assert await dev.read(1) == 5
             await dev.stop()
+    # The one-channel profile has no separate START marker. A nonzero pure
+    # fraction emits its first tick at phase zero, then must preserve every
+    # empty period in the complete dither sequence.
+    if dev.channels == 1 and f:
+        for fraction in sorted({1, 1 << (f - 1), (1 << f) - 1}):
+            config = (period, f, [fraction], 0)
+            await dev.configure(config)
+            samples = []
+            worker = cocotb.start_soon(capture(dut, samples))
+            await dev.start()
+            count = period * (1 << f)
+            await cycles(count + 8)
+            worker.cancel()
+            first = next(i for i, value in enumerate(samples) if value & 1)
+            check_stream(samples[first:first + count], config, f)
+            assert len(samples[first:first + count]) == count
+            await dev.stop()
     # A one-tick period exercises saturation at every boundary.
     config = (1, f, duties, 0)
     await dev.configure(config)
     samples = []
     worker = cocotb.start_soon(capture(dut, samples))
-    await dev.write(2, 1)
+    await dev.start()
     await cycles((1 << f) + 8)
     worker.cancel()
     marker = 1 << (dev.channels - 1)
@@ -258,7 +295,7 @@ async def pwm_dither_and_tick_lengths(dut):
         await dev.configure(config)
         samples = []
         worker = cocotb.start_soon(capture(dut, samples))
-        await dev.write(2, 1)
+        await dev.start()
         await cycles(2 * config[0] + 8)
         worker.cancel()
         marker = 1 << (dev.channels - 1)
@@ -277,16 +314,15 @@ async def atomic_commit_and_phase_continuity(dut):
     marker_channel = dev.channels - 1
     old_duties[marker_channel] = 1 << f
     new_duties[marker_channel] = 1 << f
-    if dev.channels >= 2:
-        fraction = (1 << max(0, f - 2)) if f else 0
-        old_duties[0] = (1 << f) | fraction
-        new_duties[0] = (1 << f) | ((1 << f) - 1)
+    fraction = (1 << max(0, f - 2)) if f else 0
+    old_duties[0] = (1 << f) | fraction
+    new_duties[0] = (1 << f) | ((1 << f) - 1)
     old = (period, f, old_duties, 0)
     new = (max(1, period - 1), max(0, f - 1), new_duties, 0)
     await dev.configure(old)
     samples = []
     worker = cocotb.start_soon(capture_with_pending(dut, samples))
-    await dev.write(2, 1)
+    await dev.start()
     assert await dev.read(1) == 5
     # Writes change only shadow state until the boundary commit.
     await dev.write(4, new[0] - 1)
@@ -294,15 +330,29 @@ async def atomic_commit_and_phase_continuity(dut):
     await dev.write(5, new[3])
     for channel, duty in enumerate(new[2]):
         await dev.write(0x10 + channel, duty)
+    commit_index = len(samples)
     await dev.write(2, 4)
     await cycles(period * 2 + new[0] * max(4, 1 << new[1]) + 8)
     worker.cancel()
     marker = 1 << marker_channel
-    first = next(i for i, sample in enumerate(samples)
-                 if not sample[1] and sample[0] & marker)
-    pending = next(i for i in range(first, len(samples)) if samples[i][1])
-    applied = next(i for i in range(pending + 1, len(samples))
-                   if not samples[i][1])
+    edges = [i for i, sample in enumerate(samples)
+             if sample[0] & marker and (i == 0 or not samples[i - 1][0] & marker)]
+    first = edges[0]
+    pending = next(i for i in range(commit_index, len(samples)) if samples[i][1])
+    # Acknowledgement crosses back after the actual boundary; it is not an
+    # application timestamp. Identify the new period from external PWM edges.
+    if new[0] == 1:
+        # A one-tick period saturates the marker continuously high. Its last
+        # rising edge, not an impossible pair of one-cycle-spaced edges,
+        # identifies application of the new configuration.
+        applied = edges[-1]
+        assert applied > pending
+    else:
+        applied = next(a for a, b in zip(edges, edges[1:])
+                       if a > pending and b - a == new[0])
+    completed = next(i for i in range(applied, len(samples)) if not samples[i][1])
+    assert completed - applied <= 8
+    assert all(sample[1] for sample in samples[pending:applied + 1])
     old_cycles = applied - first
     assert old_cycles > 0 and old_cycles % period == 0
     check_stream([sample[0] for sample in samples[first:applied]], old, f)
@@ -320,7 +370,7 @@ async def cancellation_bypass_and_disable(dut):
     output_mask = (1 << dev.channels) - 1
     config = (period, dev.frac, [0] * dev.channels, output_mask)
     await dev.configure(config, exponent)
-    await dev.write(2, 1)
+    await dev.start()
     assert int(dut.uo_out.value) == output_mask
     await dev.write(5, 0)
     await dev.write(2, 4)
@@ -328,7 +378,7 @@ async def cancellation_bypass_and_disable(dut):
         assert int(dut.uio_out.value) & 8
     await dev.stop()
     assert await dev.read(5) == 0
-    await dev.write(2, 1)
+    await dev.start()
     assert int(dut.uo_out.value) == 0
     await dev.write(5, output_mask)
     await dev.write(2, 4)
@@ -338,7 +388,7 @@ async def cancellation_bypass_and_disable(dut):
     assert int(dut.uo_out.value) == 0
     assert await dev.read(1) == 0x84
     assert await dev.read(5) == output_mask
-    await dev.write(2, 1)
+    await dev.start()
     assert int(dut.uo_out.value) == output_mask
     assert await dev.read(1) == 0x85
     await dev.write(5, 0)
@@ -363,5 +413,5 @@ async def cancellation_bypass_and_disable(dut):
     assert await dev.read(4) == min(255, (1 << dev.width) - 1)
     assert await dev.read(5) == 0
     assert await dev.read(0x10) == 0
-    await dev.write(2, 1)
+    await dev.start()
     assert int(dut.uo_out.value) == 0

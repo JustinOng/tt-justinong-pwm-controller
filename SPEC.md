@@ -16,8 +16,8 @@ Revision 0.3 resolves lifecycle, clock-control and SPI timing ambiguities using 
 The original eight-channel objectives and target tables below are historical
 design goals, not a guarantee that every profile fits a tile. The current RTL
 supports `NUM_CHANNELS=1..8`; the production 1×1 profile is
-`NUM_CHANNELS=2`, `PWM_WIDTH=16`, and `FRAC_WIDTH=4`, with 50 MHz all-corner
-extracted timing closure on the reference clock. Signoff results are in README.md.
+`NUM_CHANNELS=1`, `PWM_WIDTH=16`, and `FRAC_WIDTH=4`, with an integrated
+experimental ADPLL supporting ×2/×4/×8. Current signoff results are in README.md.
 Where requirements below describe eight active channels, apply them to all
 implemented channels; eight-channel acceptance applies only if that profile
 is selected and physically fits.
@@ -224,19 +224,17 @@ The PWM core shall be parameterised using the following constants:
 ```verilog
 parameter PWM_WIDTH       = 16;
 parameter FRAC_WIDTH      = 4;
-parameter NUM_CHANNELS    = 2; // Default 1x1 production profile
-parameter MAX_PLL_MULT    = 0;
-parameter ENABLE_PLL      = 0;
-parameter ENABLE_TICK_DIV = 1;
+parameter NUM_CHANNELS    = 1; // Default experimental 1x1 profile
+parameter ENABLE_TICK_DIV = 0;
 ```
 
-`MAX_PLL_MULT` represents the maximum supported multiplier exponent.
+The integrated experimental PLL is always present and reports maximum multiplier exponent three, supporting ×2/×4/×8. `ENABLE_PLL` and `MAX_PLL_MULT` are not configurable RTL parameters in this implementation.
 
 The combined integer and fractional duty-cycle width shall not exceed the 32-bit SPI register width.
 
 The implementation shall support reduced counter and fractional widths without changing the external SPI protocol.
 
-Legal synthesis parameters shall be `1 <= PWM_WIDTH <= 32`, `0 <= FRAC_WIDTH <= 8`, `PWM_WIDTH + FRAC_WIDTH <= 32`, and `1 <= NUM_CHANNELS <= 8`. `ENABLE_PLL` and `ENABLE_TICK_DIV` shall each be zero or one. With PLL hardware enabled, `1 <= MAX_PLL_MULT <= 4`; without it, `MAX_PLL_MULT = 0`. Production acceptance still requires the minimum widths in Section 23.
+Legal synthesis parameters shall be `1 <= PWM_WIDTH <= 32`, `0 <= FRAC_WIDTH <= 8`, `PWM_WIDTH + FRAC_WIDTH <= 32`, and `1 <= NUM_CHANNELS <= 8`. `ENABLE_TICK_DIV` shall be zero or one. Other profiles do not inherit the default profile's physical-fit or timing result. Production acceptance still requires the minimum widths in Section 23.
 
 With `FRAC_WIDTH=0`, the dither counter and fractional logic shall be omitted and only depth zero shall be used. The period reset value shall be `min(255, 2^PWM_WIDTH - 1)`. Channel banks shall contain `NUM_CHANNELS` entries; this parameter does not change the SPI register map.
 
@@ -703,6 +701,8 @@ An external driver requiring a minimum pulse width of 200 ns would not necessari
 ## 11.2 Programmable tick divider
 
 A global power-of-two tick divider shall be implemented where silicon area permits.
+
+The default experimental 1×1 profile omits the optional divider (`ENABLE_TICK_DIV=0`), fixing \(Q=1\). Each selected-clock cycle advances one PWM tick. PLL ×2/×4/×8 multiplication and the selected-clock monitor are unchanged.
 
 The divider shall determine the minimum pulse-width increment.
 
@@ -1172,6 +1172,8 @@ Q = 2^{TICK\_DIV\_EXP}
 
 The host shall write this register only while `RUNNING=0`, `COMMIT_PENDING=0` and `CLOCK_BUSY=0`, after the STOP settling interval if applicable. Exponents `0..7` shall be supported when the divider is implemented. Otherwise the host shall write only exponent zero. Unsupported settings have the unspecified results defined in Section 14.0.
 
+In the default divider-free profile, this register reads zero and ignores writes; CAPABILITIES bit 18 is zero.
+
 ## 14.9 Duty-cycle registers
 
 Addresses: `0x10–0x17`
@@ -1623,7 +1625,7 @@ The integrated PLL may remain experimental, provided its failure cannot interfer
 
 ## 23.2 Target implementation
 
-The following eight-channel target preserves the original project objective. It is not a claim that the eight-channel profile fits a 1×1 tile; the current provisional 1×1 physical-build profile uses four channels.
+The following eight-channel target preserves the original project objective. It is not a claim that the eight-channel profile fits a 1×1 tile; the current 1×1 physical-build profile uses one channel.
 
 ```text
 PWM channels:          8

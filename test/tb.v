@@ -6,9 +6,9 @@
 */
 module tb #(
     parameter PWM_WIDTH = 16,
-    parameter NUM_CHANNELS = 2,
+    parameter NUM_CHANNELS = 1,
     parameter FRAC_WIDTH = 4,
-    parameter ENABLE_TICK_DIV = 1
+    parameter ENABLE_TICK_DIV = 0
 ) ();
 
   // Dump the signals to a FST file. You can view it with gtkwave or surfer.
