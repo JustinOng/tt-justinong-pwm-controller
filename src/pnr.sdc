@@ -6,8 +6,8 @@ if {[info exists ::env(STEP_ID)] && $::env(STEP_ID) eq "OpenROAD.CTS"} {
 }
 source [file join [file dirname [info script]] clocks.sdc]
 if {[info exists pwm_implementation_mode]} {unset pwm_implementation_mode}
-# Reuse native resizer/routing steps after extraction. The helper only acts
-# when that step's input state contains SPEF, never during ordinary pre-route repair.
+# Require SS link models for native sizing; after extraction, restore SPEF
+# before repair instead of silently replacing it with wire estimates.
 if {[info exists ::env(STEP_ID)] && $::env(STEP_ID) in {
     OpenROAD.ResizerTimingPostGRT OpenROAD.RepairDesignPostGRT
 }} {

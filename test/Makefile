@@ -24,10 +24,11 @@ else
 # Gate level simulation:
 SIM_BUILD = sim_build/gl
 COMPILE_ARGS    += -DGL_TEST
-COMPILE_ARGS    += -DFUNCTIONAL
 COMPILE_ARGS    += -DUSE_POWER_PINS
 COMPILE_ARGS    += -DSIM
-COMPILE_ARGS    += -DUNIT_DELAY=\#1
+# Enable PDK specify-path delays for the synthesized ring oscillator.
+# These uniform 1 ns model arcs are not extracted or SDF-annotated timing.
+COMPILE_ARGS    += -gspecify
 VERILOG_SOURCES += $(PDK_ROOT)/gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog/primitives.v
 VERILOG_SOURCES += $(PDK_ROOT)/gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog/gf180mcu_fd_sc_mcu7t5v0.v
 
@@ -45,7 +46,7 @@ TOPLEVEL = tb
 
 # List test modules to run, separated by commas and without the .py suffix:
 ifeq ($(GATES),yes)
-COCOTB_TEST_MODULES = test
+COCOTB_TEST_MODULES = test,test_gate_pll
 else
 COCOTB_TEST_MODULES = test,test_pll
 endif

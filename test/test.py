@@ -6,7 +6,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
 
 
-REF_PERIOD_NS = 20
+REF_PERIOD_NS = 250
 
 
 async def cycles(count):
@@ -76,7 +76,7 @@ class Device:
         await self.write(8, exponent)
         await self.write(0x10, duty)
 
-async def setup(dut, period_ns=20):
+async def setup(dut, period_ns=250):
     global REF_PERIOD_NS
     REF_PERIOD_NS = period_ns
     dut.ena.value = 1
@@ -171,10 +171,10 @@ async def spi_registers_and_reset(dut):
     assert not (await dev.read(1)) & 0x40
     for _ in range(3):
         await RisingEdge(dut.clk)
-        await Timer(1, unit="ns")
+        await Timer(REF_PERIOD_NS / 4, unit="ns")
         assert int(dut.uo_out.value) & 4
         await FallingEdge(dut.clk)
-        await Timer(1, unit="ns")
+        await Timer(REF_PERIOD_NS / 4, unit="ns")
         assert not int(dut.uo_out.value) & 4
     await dev.write(3, 1)
     assert not int(dut.uo_out.value) & 4
@@ -183,7 +183,7 @@ async def spi_registers_and_reset(dut):
     dev.pins()
     await cycles(8)
     dut.rst_n.value = 0
-    await Timer(1, unit="ns")
+    await Timer(8, unit="ns")  # asynchronous isolation response budget
     assert int(dut.uo_out.value) == 0
     assert int(dut.uio_out.value) == 0
     assert int(dut.uio_oe.value) == 0
@@ -349,7 +349,7 @@ async def cancellation_bypass_and_disable(dut):
     dev.pins()
     await cycles(4)
     dut.ena.value = 0
-    await Timer(1, unit="ns")
+    await Timer(8, unit="ns")  # asynchronous isolation response budget
     assert int(dut.uo_out.value) == 0
     assert int(dut.uio_out.value) == 0
     assert int(dut.uio_oe.value) == 0

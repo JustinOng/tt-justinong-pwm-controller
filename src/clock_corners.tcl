@@ -16,3 +16,8 @@ create_clock -name guard_clk -period $oscillator_period [get_pins pll.dco.tuning
 set_clock_transition 3.000 [get_clocks -quiet {dco_clk guard_clk feedback_clk pwm_dco_clk}]
 set_clock_uncertainty 0.250 [get_clocks {dco_clk guard_clk}]
 set_propagated_clock [all_clocks]
+# Regenerate CDC budgets from this corner's minimum oscillator period, rather
+# than forcing slow-corner cells to meet the fast-corner's absolute delays.
+if {[llength [get_clocks -quiet pwm_ref_clk]]} {
+    pwm_apply_cdc_bounds
+}

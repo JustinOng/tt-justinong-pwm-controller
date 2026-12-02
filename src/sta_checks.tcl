@@ -24,3 +24,28 @@ foreach {check metric} $checks {
     }
 }
 puts "%OL_END_REPORT"
+
+# Prove the assumptions waived by the ordinary periodic-clock model on the
+# exact same extracted state. A separate STA process keeps all exploratory
+# loop cuts, case analysis and source-slew annotations out of signoff STA.
+if {[info exists ::env(_CURRENT_SPEF_BY_CORNER)] && ![namespace exists ::ord]} {
+    puts "%OL_CREATE_REPORT pll_physical_checks.rpt"
+    set proof_script [file join [file dirname [info script]] pll_physical_checks.tcl]
+    set ::env(PWM_PROOF_REF_PERIOD) [get_property [get_clocks ref_clk] period]
+    if {[catch {exec [info nameofexecutable] -no_splash -exit $proof_script 2>@1} proof_output]} {
+        puts $proof_output
+        error "Extracted PLL physical proof failed in $corner_name"
+    }
+    puts $proof_output
+    set proof_metrics {}
+    foreach line [split $proof_output "\n"] {
+        if {[regexp {^PWM_PROOF_MARGIN ([a-z_]+) ([0-9.]+)$} $line -> name margin]} {
+            dict set proof_metrics $name $margin
+            write_metric_num "timing__pll_${name}_margin__corner:$corner_name" $margin
+        }
+    }
+    foreach name {gray_launch bundled_capture half_cycle reset_recovery tune_previous_fall tune_next_rise source_slew tune_update_spacing pfd_reset_pulse} {
+        if {![dict exists $proof_metrics $name]} {error "Missing PLL physical proof: $name"}
+    }
+    puts "%OL_END_REPORT"
+}

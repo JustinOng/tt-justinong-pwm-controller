@@ -4,6 +4,9 @@ Install Icarus Verilog and `pip install -r requirements.txt`, then run `make`
 from this directory. `test.py` drives only Tiny Tapeout pins. RTL-only
 `test_pll.py` also forces the oscillator model to test stuck-low/high recovery.
 `results.xml` contains results; `tb.fst` contains the waveform.
+The ordinary pin tests use the supported 4 MHz reference. Monitor levels are
+sampled within each half-cycle; asynchronous reset/disable isolation is
+checked against its 8 ns response budget, not zero-delay RTL scheduling.
 
 RTL widths and divider hardware can be overridden:
 
@@ -24,3 +27,15 @@ establish silicon lock range or jitter.
 For gate-level simulation, harden the project, copy the final
 `tt_um_justinong_pwm_controller` powered netlist (`*.pnl.v`) to `gate_level_netlist.v`, set
 `PDK_ROOT`, and run `make -B GATES=yes`.
+The gate regression enables the PDK model's uniform 1 ns specify-path arcs and
+runs `test_gate_pll.py`: actual synthesized-PLL acquisition, measured clock
+ratio, PWM from the PLL, explicit bypass, and out-of-range fault recovery.
+These are synthetic cell-model delays, not SDF/extracted timing or a silicon
+lock-range guarantee. Icarus also reports unsupported edge-sensitive `ifnone`
+paths; gate simulation is a functional check, not timing-check coverage.
+Nine-corner STA and the independent extracted PLL physical checks remain the
+timing acceptance criteria.
+
+The Liberty recovery-envelope arithmetic has a separate isolated regression:
+`python -m unittest discover -s test -p test_pll_liberty.py -v` from the repository
+root. CI runs it alongside the RTL regression.

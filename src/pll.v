@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 `default_nettype none
+`ifndef SYNTHESIS
+`timescale 1ns/1ps
+`endif
 
 // Reference-domain digital PLL. `mult` is the exponent: 1, 2, 3 mean x2,
 // x4, x8. A Gray edge counter provides a full-rate frequency measurement;
@@ -97,7 +100,36 @@ module pwm_pll (
 `else
     reg pfd_up, pfd_down;
 `endif
-    wire pfd_reset_n = pll_enable && !(pfd_up && pfd_down);
+    wire pfd_both = pfd_up && pfd_down;
+    // Four serial dlyc cells delay reset assertion and, critically, hold the
+    // common reset active while their falling transition drains after the PFD
+    // outputs clear. This gives the async-reset flops time to observe RN low.
+    // pll_enable remains a direct term so disable asynchronously clears both
+    // outputs without waiting for the delay chain.
+    wire [4:0] pfd_reset_delay;
+    assign pfd_reset_delay[0] = pfd_both;
+`ifdef SYNTHESIS
+    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__dlyc_1 pfd_reset_delay0 (
+        .I(pfd_reset_delay[0]), .Z(pfd_reset_delay[1])
+    );
+    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__dlyc_1 pfd_reset_delay1 (
+        .I(pfd_reset_delay[1]), .Z(pfd_reset_delay[2])
+    );
+    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__dlyc_1 pfd_reset_delay2 (
+        .I(pfd_reset_delay[2]), .Z(pfd_reset_delay[3])
+    );
+    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__dlyc_1 pfd_reset_delay3 (
+        .I(pfd_reset_delay[3]), .Z(pfd_reset_delay[4])
+    );
+`else
+    // Nominal TT model follows the four-cell chain (dlyc mean ~= 2.36 ns);
+    // extracted per-corner minimum pulse width must be proven from Liberty.
+    assign #2.36 pfd_reset_delay[1] = pfd_reset_delay[0];
+    assign #2.36 pfd_reset_delay[2] = pfd_reset_delay[1];
+    assign #2.36 pfd_reset_delay[3] = pfd_reset_delay[2];
+    assign #2.36 pfd_reset_delay[4] = pfd_reset_delay[3];
+`endif
+    wire pfd_reset_n = pll_enable && !pfd_reset_delay[4];
 `ifdef SYNTHESIS
     // Keep the intentional self-clearing detector as technology primitives;
     // generic async-reset connectivity otherwise overapproximates a data loop.
