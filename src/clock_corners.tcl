@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Four fixed dlyc cells alone bound each ring half-cycle. These conservative
 # periods include early derating; the mux, ring inverters and routing only add
-# delay. Tighten every oscillator-driven clock, including acquisition logic.
+# delay. Retain faster acquisition bounds, but never relax below 32 MHz.
 if {[string match *_ff_* $corner_name]} {
     set oscillator_period 9.000
 } elseif {[string match *_tt_* $corner_name]} {
     set oscillator_period 17.000
 } elseif {[string match *_ss_* $corner_name]} {
-    set oscillator_period 35.000
+    set oscillator_period 31.250
 } else {
     error "Unknown oscillator timing corner $corner_name"
 }

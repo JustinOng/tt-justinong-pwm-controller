@@ -1,4 +1,4 @@
-# 8-Channel High-Resolution LED PWM Controller
+# Single-Channel High-Resolution LED PWM Controller
 
 ## Design Specification
 
@@ -7,25 +7,23 @@
 **Platform:** Tiny Tapeout  
 **Tile allocation:** 1×1  
 **Interface:** Digital-only  
-**Proposed module name:** `tt_um_led_pwm8`
-
-Revision 0.3 resolves lifecycle, clock-control and SPI timing ambiguities using host-enforced configuration constraints, shared reset/transfer logic and no channel phase-offset hardware.
+**Module name:** `tt_um_justinong_pwm_controller`
 
 ## Current implementation profile
 
-The original eight-channel objectives and target tables below are historical
-design goals. The current RTL implements one PWM channel; the production
-1×1 profile uses `PWM_WIDTH=16` and `FRAC_WIDTH=4`, with an integrated
-experimental ADPLL supporting ×2/×4/×8. Current signoff results are in README.md.
-Requirements below describing eight active channels apply to the single
-implemented channel; historical eight-channel targets are not supported RTL
-configurations.
+The controller implements one PWM channel. The 1×1 profile uses
+`PWM_WIDTH=16`, `FRAC_WIDTH=4`, and `ENABLE_TICK_DIV=0`, with an integrated
+experimental ADPLL supporting ×2/×4/×8.
+
+The maximum external reference input is **4 MHz** (minimum period **250 ns**).
+The maximum PLL multiplier is **×8**, giving a maximum selected PWM clock of
+**32 MHz** (minimum period **31.25 ns**). Reference bypass is limited to 4 MHz.
 
 ---
 
 # 1. Project objectives
 
-Design an eight-channel, SPI-controlled, high-resolution PWM controller optimised for LED brightness control, with particular emphasis on smooth brightness transitions at very low duty cycles.
+Design a single-channel, SPI-controlled, high-resolution PWM controller optimised for LED brightness control, with particular emphasis on smooth brightness transitions at very low duty cycles.
 
 The controller shall combine conventional high-speed PWM with fractional duty-cycle dithering to achieve brightness resolution beyond the physical resolution of the PWM counter.
 
@@ -36,7 +34,7 @@ The principal design objectives are:
 - Smooth LED fades, particularly at low brightness.
 - High effective duty-cycle resolution.
 - Low visible flicker and temporal brightness variation.
-- Eight independently configurable PWM outputs.
+- One configurable PWM output.
 - A single shared global PWM counter.
 - Double-buffered duty-cycle registers.
 - Atomic configuration updates at PWM period boundaries.
@@ -50,29 +48,30 @@ The design shall prioritise usable optical brightness resolution over nominal nu
 
 # 2. Target specifications
 
-| Parameter | Baseline target | Stretch target |
-|---|---|---|
-| Technology | GF180MCU | — |
-| Tile allocation | 1×1 | — |
-| PWM channels | 8 | — |
-| Physical counter width | 16 bits | 20–24 bits |
-| Fractional duty width | 4 bits | 6–8 bits |
-| Combined duty register | 20 bits | Up to 32 bits |
-| PWM frequency | 2–4 kHz | 1–20 kHz |
-| PWM alignment | Edge-aligned | — |
-| PWM polarity | Active high | Configurable |
-| Duty-cycle range | 0–100% | — |
-| PWM clock frequency | 20–50 MHz | 100 MHz |
-| PLL multiplier | ×1, ×2, ×4, ×8 | ×16 |
-| Dithering | Bit-reversed temporal | Channel phase offsets |
-| Dithering depth | SPI configurable | — |
-| Minimum pulse width | Global programmable tick divider | Per-channel control |
-| SPI protocol | Mode 0 | — |
-| SPI register width | 32 bits | — |
-| Gamma correction | External host | — |
-| Hardware PLL bypass | Required | — |
-| PLL fault recovery | Required | — |
-| Analog pins | None | — |
+| Parameter | Requirement |
+|---|---|
+| Technology | GF180MCU |
+| Tile allocation | 1×1 |
+| PWM channels | 1 |
+| Physical counter width | 16 bits |
+| Fractional duty width | 4 bits |
+| Combined duty register | 20 bits |
+| PWM frequency | 2–4 kHz application target |
+| PWM alignment | Edge-aligned |
+| PWM polarity | Active high |
+| Duty-cycle range | 0–100% |
+| Reference clock input | Maximum 4 MHz |
+| PWM clock frequency | Maximum 32 MHz after PLL |
+| PLL multiplier | ×1 bypass, ×2, ×4, ×8 |
+| Dithering | Bit-reversed temporal |
+| Dithering depth | SPI configurable |
+| Minimum pulse width | One selected-clock cycle in the default profile |
+| SPI protocol | Mode 0 |
+| SPI register width | 32 bits |
+| Gamma correction | External host |
+| Hardware PLL bypass | Required |
+| PLL fault recovery | Required |
+| Analog pins | None |
 
 All clock frequency targets are subject to physical implementation, timing closure and oscillator characterisation.
 
@@ -99,7 +98,7 @@ The controller shall consist of the following functional blocks:
                        CLK_PWM
                           |
                   +-------v-------+
-                  | Tick Divider  |
+                  | Tick (Q = 1)  |
                   +-------+-------+
                           |
                        PWM_TICK
@@ -125,13 +124,11 @@ The controller shall consist of the following functional blocks:
                           |
                   PWM TIMEBASE BUS
                           |
-       +---------+--------+--------+---------+
-       |         |                 |         |
-    +--v--+   +--v--+           +--v--+   +--v--+
-    | CH0 |   | CH1 |    ...    | CH6 |   | CH7 |
-    +--+--+   +--+--+           +--+--+   +--+--+
-       |         |                 |         |
-     PWM0      PWM1              PWM6      PWM7
+                  +-------v-------+
+                  |   Channel 0   |
+                  +-------+-------+
+                          |
+                         PWM0
 
 
  SPI SCLK ----+
@@ -146,7 +143,7 @@ The controller shall consist of the following functional blocks:
                          v
                   Active Registers
                          |
-                    PWM Channels
+                    PWM Channel 0
 ```
 
 The reference clock domain shall contain all configuration and supervisory logic.
@@ -218,13 +215,13 @@ parameter FRAC_WIDTH      = 4;
 parameter ENABLE_TICK_DIV = 0;
 ```
 
-The integrated experimental PLL is always present and reports maximum multiplier exponent three, supporting ×2/×4/×8. `ENABLE_PLL` and `MAX_PLL_MULT` are not configurable RTL parameters in this implementation.
+The integrated experimental PLL is always present and reports maximum multiplier exponent three, supporting ×2/×4/×8.
 
 The combined integer and fractional duty-cycle width shall not exceed the 32-bit SPI register width.
 
 The implementation shall support reduced counter and fractional widths without changing the external SPI protocol.
 
-Legal synthesis parameters shall be `1 <= PWM_WIDTH <= 32`, `0 <= FRAC_WIDTH <= 8`, and `PWM_WIDTH + FRAC_WIDTH <= 32`. `ENABLE_TICK_DIV` shall be zero or one. Other width/divider profiles do not inherit the default profile's physical-fit or timing result. Production acceptance still requires the minimum widths in Section 23.
+Legal synthesis parameters shall be `1 <= PWM_WIDTH <= 32`, `0 <= FRAC_WIDTH <= 8`, and `PWM_WIDTH + FRAC_WIDTH <= 32`. `ENABLE_TICK_DIV` shall be zero or one. Physical fit and timing closure shall be verified for the selected widths and divider setting. Production acceptance requires the minimum widths in Section 23.
 
 With `FRAC_WIDTH=0`, the dither counter and fractional logic shall be omitted and only depth zero shall be used. The period reset value shall be `min(255, 2^PWM_WIDTH - 1)`. The single channel has one shadow and one active duty register.
 
@@ -392,7 +389,7 @@ It shall not increment on every PWM clock cycle.
 
 For four fractional bits, the counter shall repeat every 16 PWM periods.
 
-This architecture avoids eight separate fractional accumulators.
+Bit reversal shall be implemented using wiring rather than a fractional accumulator.
 
 ## 7.3 Bit-reversed temporal distribution
 
@@ -507,7 +504,7 @@ When the dithering depth changes, the new configuration shall take effect at the
 
 ## 7.7 Optional channel phase offsets
 
-Channel phase offsets shall not be implemented in this revision. All channels shall use the same global dither phase, `CAPABILITIES[19]` shall read zero, and the host shall write `PHASE_OFFSET_EN=0`. A future stretch implementation would require a separate phase-offset contract.
+Channel phase offsets shall not be implemented. `CAPABILITIES[19]` shall read zero, and the host shall write `PHASE_OFFSET_EN=0`.
 
 # 8. PWM output generation
 
@@ -667,14 +664,10 @@ For a 4 kHz PWM frequency with four fractional bits and no tick division:
 
 | PWM clock | Ticks per period | Averaged intervals | Effective resolution |
 |---:|---:|---:|---:|
-| 5 MHz | 1,250 | 20,000 | 14.29 bits |
-| 10 MHz | 2,500 | 40,000 | 15.29 bits |
-| 20 MHz | 5,000 | 80,000 | 16.29 bits |
-| 25 MHz | 6,250 | 100,000 | 16.61 bits |
-| 40 MHz | 10,000 | 160,000 | 17.29 bits |
-| 50 MHz | 12,500 | 200,000 | 17.61 bits |
-| 80 MHz | 20,000 | 320,000 | 18.29 bits |
-| 100 MHz | 25,000 | 400,000 | 18.61 bits |
+| 4 MHz | 1,000 | 16,000 | 13.97 bits |
+| 8 MHz | 2,000 | 32,000 | 14.97 bits |
+| 16 MHz | 4,000 | 64,000 | 15.97 bits |
+| 32 MHz | 8,000 | 128,000 | 16.97 bits |
 
 These values describe electrical time-averaged resolution and do not guarantee equivalent optical resolution.
 
@@ -684,15 +677,15 @@ These values describe electrical time-averaged resolution and do not guarantee e
 
 External LED drivers and switching transistors may be unable to respond linearly to extremely short PWM pulses.
 
-For example, a 40 MHz PWM clock produces a minimum physical pulse width of 25 ns.
+For example, a 32 MHz PWM clock produces a minimum physical pulse width of 31.25 ns.
 
-An external driver requiring a minimum pulse width of 200 ns would not necessarily reproduce a 25 ns pulse accurately.
+An external driver requiring a minimum pulse width of 200 ns would not necessarily reproduce a 31.25 ns pulse accurately.
 
 ## 11.2 Programmable tick divider
 
 A global power-of-two tick divider shall be implemented where silicon area permits.
 
-The default experimental 1×1 profile omits the optional divider (`ENABLE_TICK_DIV=0`), fixing \(Q=1\). Each selected-clock cycle advances one PWM tick. PLL ×2/×4/×8 multiplication and the selected-clock monitor are unchanged.
+The default experimental 1×1 profile omits the optional divider (`ENABLE_TICK_DIV=0`), fixing \(Q=1\). Each selected-clock cycle advances one PWM tick. PLL ×2/×4/×8 multiplication and the selected-clock monitor are available.
 
 The divider shall determine the minimum pulse-width increment.
 
@@ -704,16 +697,18 @@ Q = 2^q
 t_{MIN} = \frac{Q}{f_{CLK\_PWM}}
 \]
 
-| Divider exponent | Division | Minimum pulse at 40 MHz |
+For RTL builds with `ENABLE_TICK_DIV=1`:
+
+| Divider exponent | Division | Minimum pulse at 32 MHz |
 |---:|---:|---:|
-| 0 | 1 | 25 ns |
-| 1 | 2 | 50 ns |
-| 2 | 4 | 100 ns |
-| 3 | 8 | 200 ns |
-| 4 | 16 | 400 ns |
-| 5 | 32 | 800 ns |
-| 6 | 64 | 1.6 µs |
-| 7 | 128 | 3.2 µs |
+| 0 | 1 | 31.25 ns |
+| 1 | 2 | 62.5 ns |
+| 2 | 4 | 125 ns |
+| 3 | 8 | 250 ns |
+| 4 | 16 | 500 ns |
+| 5 | 32 | 1 µs |
+| 6 | 64 | 2 µs |
+| 7 | 128 | 4 µs |
 
 The divider should be implemented using a synchronous clock-enable signal rather than introducing another independent clock domain.
 
@@ -763,12 +758,14 @@ Where \(K\) is configured through SPI.
 | 1 | ×2 | Required design target |
 | 2 | ×4 | Required design target |
 | 3 | ×8 | Required design target |
-| 4 | ×16 | Stretch target |
-| 5–7 | Reserved | Unsupported |
+| 4–7 | Reserved | Unsupported |
 
 The PLL shall not require external analog signals.
 
 The supported multiplier range shall be limited by the oscillator tuning range and the maximum safe PWM clock frequency.
+
+The external reference shall not exceed 4 MHz. The maximum supported
+multiplier shall be ×8 and the selected PWM clock shall not exceed 32 MHz.
 
 ## 12.2 PLL architecture
 
@@ -1079,7 +1076,6 @@ Example settings:
 | `0x02` | PLL ×2 |
 | `0x04` | PLL ×4 |
 | `0x06` | PLL ×8 |
-| `0x08` | PLL ×16, if supported |
 | `0x16` | PLL ×8 with clock monitor |
 
 The host shall write clock configuration only while `RUNNING=0`, `COMMIT_PENDING=0` and `CLOCK_BUSY=0`, after the STOP settling interval if applicable. For bypass, it shall use `PLL_BYPASS=1` and `PLL_MULT=0`; otherwise it shall use an implemented exponent in `1..MAX_PLL_MULT`, with `ENABLE_PLL=1` and `FORCE_BYPASS=0`. Unsupported settings are host errors under Section 14.0, not automatic bypass requests.
@@ -1287,24 +1283,24 @@ The host should use a calibrated optical transfer function instead of a simple g
 Assume:
 
 ```text
-Reference clock:       5 MHz
+Reference clock:       4 MHz
 PLL multiplier:       x8
-PWM clock:             40 MHz
+PWM clock:             32 MHz
 Tick divider:          1
 PWM frequency:         4 kHz
-Ticks per period:      10,000
+Ticks per period:      8,000
 Fractional depth:      4
-Brightness intervals:  160,000
+Brightness intervals:  128,000
 ```
 
 The minimum nonzero average duty cycle is:
 
 \[
-D_{MIN} = \frac{1}{160000}
+D_{MIN} = \frac{1}{128000}
 \]
 
 \[
-D_{MIN} = 0.000625\%
+D_{MIN} = 0.00078125\%
 \]
 
 Assuming gamma 2.2 and a linear optical response to pulse energy:
@@ -1312,33 +1308,31 @@ Assuming gamma 2.2 and a linear optical response to pulse energy:
 | Requested perceived brightness | Duty register | Average pulse width |
 |---:|---:|---:|
 | 0% | 0 | 0 ns |
-| 0.5% | 1 | 1.5625 ns |
-| 1% | 6 | 9.375 ns |
-| 2% | 29 | 45.3125 ns |
-| 5% | 220 | 343.75 ns |
-| 10% | 1,010 | 1.578 µs |
-| 25% | 7,579 | 11.842 µs |
-| 50% | 34,822 | 54.409 µs |
-| 75% | 84,968 | 132.763 µs |
+| 0.5% | 1 | 1.953125 ns |
+| 1% | 5 | 9.765625 ns |
+| 2% | 23 | 44.921875 ns |
+| 5% | 176 | 343.75 ns |
+| 10% | 808 | 1.578125 µs |
+| 25% | 6,063 | 11.841797 µs |
+| 50% | 27,858 | 54.410156 µs |
+| 75% | 67,974 | 132.761719 µs |
 | 100% | Full-duty override | Continuous |
 
-Pulse widths below 25 ns in this table are time-averaged values, not actual generated physical pulses.
+Pulse widths below 31.25 ns in this table are time-averaged values, not actual generated physical pulses.
 
-For example, a 1.5625 ns average pulse width is generated using one physical 25 ns pulse every 16 PWM periods.
+For example, a 1.953125 ns average pulse width is generated using one physical 31.25 ns pulse every 16 PWM periods.
 
 # 17. Recommended operating profiles
 
-| Profile | PWM clock | PWM frequency | Dither bits | Minimum pulse rate | Average resolution |
-|---|---:|---:|---:|---:|---:|
-| PLL bypass | 10 MHz | 2 kHz | 3 | 250 Hz | 15.29 bits |
-| Low-frequency reference | 5 MHz | 2 kHz | 3 | 250 Hz | 14.29 bits |
-| Standard LED | 40 MHz | 4 kHz | 4 | 250 Hz | 17.29 bits |
-| High pulse repetition | 40 MHz | 8 kHz | 4 | 500 Hz | 16.29 bits |
-| High native resolution | 50 MHz | 4 kHz | 4 | 250 Hz | 17.61 bits |
-| High-speed stretch | 100 MHz | 8 kHz | 4 | 500 Hz | 17.61 bits |
-| 200 ns minimum pulse | 40 MHz | 4 kHz | 4 | 250 Hz | 14.29 bits |
+These settings use a 4 MHz reference and no tick division. PLL operation
+requires successful acquisition within the characterised oscillator range.
 
-The final profile uses a tick divider of eight. All other profiles use a divider of one.
+| Profile | Clock source | PWM clock | PWM frequency | Dither bits | Minimum pulse rate | Average resolution |
+|---|---|---:|---:|---:|---:|---:|
+| PLL bypass | Reference | 4 MHz | 2 kHz | 3 | 250 Hz | 13.97 bits |
+| Low multiplier | PLL ×2 | 8 MHz | 2 kHz | 3 | 250 Hz | 14.97 bits |
+| Standard LED | PLL ×8 | 32 MHz | 4 kHz | 4 | 250 Hz | 16.97 bits |
+| High pulse repetition | PLL ×8 | 32 MHz | 8 kHz | 4 | 500 Hz | 15.97 bits |
 
 The standard LED profile shall be the primary performance target.
 
@@ -1384,8 +1378,8 @@ The principal PWM storage requirements are:
 Global PWM counter:         W
 Active period register:     W
 Shadow period register:     W
-Active duty registers:      8 × (W + F)
-Shadow duty registers:      8 × (W + F)
+Active duty register:       W + F
+Shadow duty register:       W + F
 Global dither counter:      F
 ```
 
@@ -1397,24 +1391,12 @@ Where:
 The total principal register count is:
 
 \[
-N_{FF} = 19W + 17F
+N_{FF} = 5W + 3F
 \]
 
 This excludes control registers, output registers, synchronizers, full-duty masks, SPI storage and PLL circuitry.
 
-| Physical bits | Fractional bits | Principal FF count |
-|---:|---:|---:|
-| 12 | 3 | 279 |
-| 12 | 4 | 296 |
-| 14 | 4 | 334 |
-| 16 | 3 | 355 |
-| **16** | **4** | **372** |
-| 16 | 6 | 406 |
-| 16 | 8 | 440 |
-| 20 | 4 | 448 |
-| 24 | 4 | 524 |
-| 24 | 8 | 592 |
-| 32 | 0 | 608 |
+For `PWM_WIDTH=16` and `FRAC_WIDTH=4`, this is 92 principal storage bits.
 
 ## 19.2 Required optimisations
 
@@ -1424,8 +1406,7 @@ The implementation shall minimise area by:
 - Sharing a single global dither counter.
 - Implementing bit reversal using wiring.
 - Using small fractional comparators.
-- Avoiding eight independent fractional accumulators.
-- Avoiding eight independent PWM counters.
+- Avoiding redundant fractional accumulators and PWM counters.
 - Using registered equality-comparison PWM generation where advantageous.
 - Avoiding full-width per-channel incrementers.
 - Sharing SPI transmit and receive storage.
@@ -1435,60 +1416,21 @@ The implementation shall minimise area by:
 - Implementing a small PLL feedback divider.
 - Implementing a low-area digital PLL loop filter.
 
-## 19.3 Area fallback priority
-
-The following configurations shall be evaluated through synthesis and physical implementation.
-
-| Configuration | Physical bits | Fractional bits | PLL |
-|---|---:|---:|---|
-| A | 24 | 4 | ×2–×8 |
-| B | 20 | 4 | ×2–×8 |
-| C | 16 | 6 | ×2–×8 |
-| D — Baseline | 16 | 4 | ×2–×8 |
-| E | 14 | 4 | ×2–×8 |
-| F | 12 | 4 | ×2–×8 |
-| G | 12 | 3 | ×2–×8 |
-| H — Reference | 16 | 4 | Bypass only |
-
-The preferred implementation shall be Configuration D.
-
-Higher-resolution configurations shall only be selected where they do not compromise PLL performance, timing closure or reliable bypass operation.
-
-If the design exceeds the tile area, optional monitoring and phase-offset features should be removed before reducing useful PWM resolution.
-
-The number of channels, double-buffering and hardware clock bypass shall not be sacrificed.
 
 # 20. RTL module organisation
 
 ```text
 src/
-├── tt_um_led_pwm8.v
+├── project.v
 ├── spi_slave.v
-├── register_bank.v
 ├── pwm_core.v
-├── pwm_channel.v
-├── dither_generator.v
-├── tick_divider.v
-├── commit_cdc.v
-├── clock_manager.v
-├── cdc_sync.v
-└── pll/
-    ├── adpll.v
-    ├── phase_freq_detector.v
-    ├── digital_loop_filter.v
-    ├── feedback_divider.v
-    ├── lock_detector.v
-    └── dco_gf180.v
+├── pll.v
+└── dco.v
 
 test/
-├── test_spi.py
-├── test_pwm.py
-├── test_dither.py
-├── test_low_brightness.py
-├── test_commit.py
-├── test_clock_switching.py
-├── test_pll_failure.py
-└── test_led_fade.py
+├── tb.v
+├── test.py
+└── test_pll.py
 ```
 
 The PWM core shall be technology-independent synthesizable RTL.
@@ -1509,9 +1451,8 @@ A behavioural PLL model shall be provided for functional simulation.
 | Maximum counter value | Correct rollover |
 | Minimum period | Correct one-tick period |
 | Duty exceeds period | Saturation to full duty |
-| Eight different duties | Correct independent outputs |
 | Mid-period SPI write | No change to current PWM output |
-| Atomic commit | All channels update simultaneously |
+| Atomic commit | Duty, period, full-duty mask and dither depth update together |
 | Period change | Applied only at rollover |
 | Output registration | No unintended narrow glitches |
 
@@ -1562,7 +1503,6 @@ The following application-level tests shall be performed:
 - Measurement of low-brightness pulse spacing.
 - Measurement of output pulse-width accuracy.
 - Verification of monotonic averaged electrical brightness.
-- Measurement of simultaneous switching across eight outputs.
 - Optical testing with an external LED driver.
 
 Where practical, optical output should be measured using a photodiode to quantify brightness linearity and temporal modulation.
@@ -1609,44 +1549,29 @@ The integrated PLL may remain experimental, provided its failure cannot interfer
 
 ## 23.2 Target implementation
 
-The following eight-channel target preserves the original project objective as historical context only. The current RTL implements one channel and does not support this target.
-
 ```text
-PWM channels:          8
+PWM channels:          1
 Physical counter:      16 bits
 Fractional duty:       4 bits
 Combined duty width:   20 bits
-PWM clock:             40 MHz
+Reference clock:       4 MHz maximum
+PWM clock:             32 MHz maximum
 PWM frequency:         4 kHz
-Averaged intervals:    160,000
-Effective resolution:  17.29 bits
-Minimum pulse width:   25 ns
+Averaged intervals:    128,000
+Effective resolution:  16.97 bits
+Minimum pulse width:   31.25 ns
 Lowest pulse rate:     250 Hz
 PLL multipliers:       x2, x4, x8
 PLL bypass:            Hardware and software
 Tile allocation:       1x1
 ```
 
-## 23.3 Stretch implementation
-
-The stretch implementation may additionally provide:
-
-- A 20-bit or 24-bit physical counter.
-- Six to eight fractional duty bits.
-- Up to 32-bit combined fixed-point duty registers.
-- A PWM clock approaching 100 MHz.
-- PLL multiplication up to ×16.
-- Channel-specific dither phase offsets.
-- Improved minimum pulse-width control.
-
-Stretch features shall not compromise reliable baseline operation.
-
 # 24. Design priority
 
 The implementation shall follow the following order of priority:
 
 1. Reliable reference-clock PWM operation.
-2. Eight independent LED control channels.
+2. One reliable LED control channel.
 3. Smooth low-brightness dimming.
 4. Atomic and glitch-free configuration updates.
 5. Evenly distributed fractional dithering.

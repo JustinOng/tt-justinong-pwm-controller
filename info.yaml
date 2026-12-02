@@ -5,7 +5,7 @@ project:
   discord:      "justinong"
   description:  "Single-channel SPI fractional PWM controller with integrated experimental ADPLL"
   language:     "Verilog"
-  clock_hz:     50000000 # All-corner timing target
+  clock_hz:     4000000 # Maximum reference input; PLL x8 gives 32 MHz
 
   # How many tiles your design occupies? A single tile is about 340x160 uM.
   tiles: "1x1"          # Valid values: 1x1, 1x2, 2x2, 3x2, 4x2, 3x4 or 4x4

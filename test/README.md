@@ -13,8 +13,8 @@ make -B ENABLE_TICK_DIV=1
 ```
 
 The controller implements one channel. The default 1×1 profile uses
-`ENABLE_TICK_DIV=0`. The optional divider can still be exercised in other
-RTL profiles, which do not inherit the default's physical-fit result.
+`ENABLE_TICK_DIV=0`. The optional divider can be exercised in other RTL
+profiles; physical fit and timing closure must be verified for each profile.
 
 The PLL regression covers ×2/×4/×8 acquisition, off-grid tracking, acquisition
 failure, live-oscillator acquisition timeout, post-lock clock loss, cancellation

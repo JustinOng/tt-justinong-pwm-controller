@@ -43,7 +43,7 @@ proc pwm_apply_clock_exceptions {} {
     set_max_delay 4.000 -ignore_clock_latency -from $tune_q -to $tune_d
     set_min_delay 0.000 -ignore_clock_latency -from $tune_q -to $tune_d
     # Multiplier is latched during the manager's eight-reference-cycle drain.
-    # Bound its decode below one 20 ns reference cycle; it is already stable
+    # Bound its decode below one 250 ns reference cycle; it is already stable
     # long before the oscillator starts, not a live asynchronous control bus.
     set mult_q [pwm_reg_pins {^pll[.]mult_active\[[01]\]$} CLK 2]
     set mult_d [pwm_reg_pins {^pll[.](feedback_div_count\[[01]\]|feedback_clk)$} D 3]
@@ -64,7 +64,7 @@ proc pwm_apply_clock_exceptions {} {
     # Bound their physical response instead of requiring an arbitrary phase
     # relationship between independent clocks. Ordinary PWM data stays timed.
     # OpenSTA includes set_output_delay in max_delay: 12 - 4 leaves an
-    # 8 ns asynchronous response, still below one 20 ns reference cycle.
+    # 8 ns asynchronous response, still below one 250 ns reference cycle.
     set isolation [pwm_reg_pins {^pwm_release$} CLK 1]
     set_max_delay 12.000 -ignore_clock_latency -from $isolation -to [get_ports {uo_out[0]}]
     set_min_delay 0.000 -ignore_clock_latency -from $isolation -to [get_ports {uo_out[0]}]

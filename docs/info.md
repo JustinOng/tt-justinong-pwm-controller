@@ -22,13 +22,15 @@ shadows; the next START reinitializes all private timebase state.
 Reset or `ena=0` clears all configuration.
 
 The integrated experimental ADPLL supports ×2/×4/×8 clock multiplication.
+External `clk` must not exceed 4 MHz (250 ns minimum period); ×8 gives a maximum
+selected PWM clock of 32 MHz (31.25 ns minimum period).
 SPI and supervision always use external `clk`; the PLL cannot stall SPI.
 Reset selects reference-clock bypass. Write CLOCK_CONFIG while stopped:
 `0x01` selects bypass, `0x02` requests ×2, `0x04` requests ×4, and `0x06`
 requests ×8; add `0x10` to enable the selected-clock monitor.
 Wait for CLOCK_BUSY to clear, then check PLL_LOCKED/BYPASS_ACTIVE and PLL_FAULT
-before START. The selected PWM clock must not exceed 50 MHz; PLL oscillator
-range and lock behavior require characterization, not just digital STA.
+before START. PLL oscillator range and lock behavior require characterization,
+not just digital STA.
 A new FORCE_BYPASS assertion or detected PLL failure stops PWM, cancels
 transfers, retains shadows, and restores stored CLOCK_CONFIG to bypass while
 preserving monitor enable. Neither recovery nor STOP waits for a PWM edge.
@@ -71,8 +73,8 @@ followed by 32 data bits. Writes take effect only on CS_N deassertion after
 exactly 40 rising SCLK edges; short/overlong writes are discarded. Read data
 is captured after the header and sent during the data portion.
 
-Use SCLK at most `f_REF/16`, with each high/low interval at least eight
-reference cycles. MOSI changes on falling SCLK edges, with four-cycle
+Use SCLK at most `f_REF/16` (250 kHz at the 4 MHz reference limit), with each
+high/low interval at least eight reference cycles. MOSI changes on falling SCLK edges, with four-cycle
 setup/hold around rising edges. CS_N setup, hold after the final falling
 edge, and inactive time must each be at least four cycles. Hold CS_N high
 during reset/disable and for at least four cycles after release.
@@ -104,12 +106,13 @@ Example startup (addresses and data in hexadecimal):
    reconfiguring or restarting. Change clock monitoring only while stopped
    with no pending transfer or clock recovery.
 
-At 20 MHz, the example produces 4 kHz PWM with a 50 ns minimum tick.
-These are arithmetic settings, not characterised silicon limits.
+At a 4 MHz reference in reset-default bypass, the example produces 800 Hz PWM
+with a 250 ns minimum tick. These are arithmetic settings, not characterised
+silicon limits.
 
 Run `make -C test` after installing `test/requirements.txt` and Icarus Verilog.
-See the README physical-validation section for the current profile's generated
-GDS, extracted timing results, and oscillator limitations.
+See the README physical-implementation section for timing constraints, build
+instructions, and oscillator limitations.
 Post-silicon optical performance remains uncharacterized.
 
 ## External hardware

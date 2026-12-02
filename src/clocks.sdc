@@ -2,11 +2,11 @@
 # Self-contained LibreLane/OpenSTA constraints for reference and selected PWM clocks.
 # Keep this file synchronized with src/project.v and the explicit DCO hierarchy.
 source [file join [file dirname [info script]] pll_sta.tcl]
-create_clock -name ref_clk -period 20.000 [get_ports clk]
-# Slow-corner implementation bound. clock_corners.tcl tightens the oscillator
-# bound independently for each signoff PVT; no PWM frequency reduction is used.
-create_clock -name dco_clk -period 35.000 [get_pins pll.dco.clock_driver/Z]
-create_clock -name guard_clk -period 35.000 [get_pins pll.dco.tuning_guard/Z]
+create_clock -name ref_clk -period 250.000 [get_ports clk]
+# Maximum operating PWM clock is 32 MHz (4 MHz reference times eight).
+# clock_corners.tcl retains faster free-running bounds during acquisition.
+create_clock -name dco_clk -period 31.250 [get_pins pll.dco.clock_driver/Z]
+create_clock -name guard_clk -period 31.250 [get_pins pll.dco.tuning_guard/Z]
 # This divider clocks only one PFD flop, so it needs no CTS tree. OpenROAD's
 # gater-cloning traversal follows its data feedback when it is a CTS root.
 # Keep the clock in every timing-analysis step, including full signoff.
@@ -18,7 +18,7 @@ if {![info exists ::env(STEP_ID)] || $::env(STEP_ID) ne "OpenROAD.CTS"} {
 if {[info exists pwm_implementation_mode]} {
     # A primary representative clock lets CTS build the shared tree once.
     # Signoff below restores the actual generated-clock source relationships.
-    create_clock -name pwm_ref_clk -period 20.000 [get_pins clock_source_mux/Z]
+    create_clock -name pwm_ref_clk -period 31.250 [get_pins clock_source_mux/Z]
     set_case_analysis 0 [pwm_reg_pins {^pll_selected$} Q 1]
 } else {
     unset_case_analysis [pwm_reg_pins {^pll_selected$} Q 1]
@@ -38,8 +38,8 @@ if {![info exists pwm_implementation_mode]} {
 }
 set_propagated_clock [all_clocks]
 
-# Preserve the established interface timing model (4 ns I/O budget, 72.91 fF
-# loads, and the original GF180 input drivers). SPI data remains timed to clk.
+# Interface timing model: 4 ns I/O budget, 72.91 fF loads, and GF180 input
+# drivers. SPI data remains timed to clk.
 foreach port [get_ports {ena rst_n ui_in[*] uio_in[*]}] {
     set_input_delay 4.000 -clock [get_clocks ref_clk] -add_delay $port
 }
