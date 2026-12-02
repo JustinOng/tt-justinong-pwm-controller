@@ -5,18 +5,16 @@ from this directory. `test.py` drives only Tiny Tapeout pins. RTL-only
 `test_pll.py` also forces the oscillator model to test stuck-low/high recovery.
 `results.xml` contains results; `tb.fst` contains the waveform.
 
-RTL channel count, widths and divider hardware can be overridden:
+RTL widths and divider hardware can be overridden:
 
 ```sh
-make -B NUM_CHANNELS=2
-make -B NUM_CHANNELS=8
 make -B PWM_WIDTH=4 FRAC_WIDTH=0 ENABLE_TICK_DIV=0
 make -B ENABLE_TICK_DIV=1
 ```
 
-`NUM_CHANNELS` supports values 1 through 8; the default 1×1 profile uses
-one channel with `ENABLE_TICK_DIV=0`. The optional divider can still be
-exercised in other RTL profiles, which do not inherit the default's physical-fit result.
+The controller implements one channel. The default 1×1 profile uses
+`ENABLE_TICK_DIV=0`. The optional divider can still be exercised in other
+RTL profiles, which do not inherit the default's physical-fit result.
 
 The PLL regression covers ×2/×4/×8 acquisition, off-grid tracking, acquisition
 failure, live-oscillator acquisition timeout, post-lock clock loss, cancellation

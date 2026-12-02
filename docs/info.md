@@ -1,9 +1,8 @@
 ## How it works
 
-The controller supports a parameterized channel count from one through eight.
-The default physical-build profile for the 1×1 tile has one channel,
-with a 16-bit integer duty and four fractional bits.
-One shared bit-reversed dither phase distributes
+The controller implements one PWM channel. The default physical-build profile
+for the 1×1 tile has a 16-bit integer duty and four fractional bits.
+A bit-reversed dither phase distributes
 fractional extra ticks across periods. Depth zero ignores
 the fractional bits; reduced depths use their most significant bits. Gamma
 correction belongs on the host.
@@ -56,7 +55,7 @@ and continue in reference-clock bypass.
 | `clk`, `rst_n`, `ena` | Reference clock, active-low reset, project enable |
 | `ui_in[0:3]` | SPI SCLK, MOSI, CS_N, FORCE_BYPASS |
 | `ui_in[7:4]` | Reserved; tie low |
-| `uo_out[7:0]` | PWM channels 7 through 0; unimplemented upper outputs are zero |
+| `uo_out[0]`, `uo_out[7:1]` | PWM channel 0; unused upper outputs are zero |
 | `uio[0]` | MISO; high-impedance when deselected/reset/disabled |
 | `uio[1]` | PLL locked |
 | `uio[2]` | Clock monitor |
@@ -78,12 +77,12 @@ edge, and inactive time must each be at least four cycles. Hold CS_N high
 during reset/disable and for at least four cycles after release.
 
 The register map and host validity rules are in SPEC.md, Sections 13–14.
-`DEVICE_ID` is `0x50574D38` for every channel-count profile. CAPABILITIES
-reports the compiled channel count (discoverable by host software), widths,
+`DEVICE_ID` is `0x50574D38`. CAPABILITIES reports one channel, widths,
 optional tick division, the integrated PLL and its maximum multiplier exponent.
-Duty registers for absent channels read zero and ignore writes; full-duty mask bits for absent
-channels are ignored. Unused upper outputs are zero. Upper unused duty bits
-are ignored on writes and read zero. Host software must enforce all other
+Only duty address `0x10` is implemented; `0x11–0x17` read zero and ignore writes.
+Only full-duty mask bit 0 is implemented; upper bits are ignored and read zero.
+Unused upper outputs are zero. Upper unused duty bits are ignored on writes
+and read zero. Host software must enforce all other
 value ranges, reserved bits and command sequencing.
 
 START and COMMIT use a bundled-data request/acknowledgement handshake across

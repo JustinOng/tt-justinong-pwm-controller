@@ -5,8 +5,7 @@
 module pwm_core #(
     parameter PWM_WIDTH = 16,
     parameter FRAC_WIDTH = 4,
-    parameter ENABLE_TICK_DIV = 0,
-    parameter NUM_CHANNELS = 1
+    parameter ENABLE_TICK_DIV = 0
 ) (
     input wire clk,
     input wire rst_n,
@@ -14,13 +13,13 @@ module pwm_core #(
     input wire stop,
     input wire commit,
     input wire [PWM_WIDTH-1:0] period_shadow,
-    input wire [NUM_CHANNELS*(PWM_WIDTH+FRAC_WIDTH)-1:0] duty_shadow,
-    input wire [NUM_CHANNELS-1:0] full_shadow,
+    input wire [PWM_WIDTH+FRAC_WIDTH-1:0] duty_shadow,
+    input wire full_shadow,
     input wire [3:0] depth_shadow,
     input wire [2:0] tick_exp,
     output reg running,
     output reg pending,
-    output wire [NUM_CHANNELS-1:0] pwm
+    output wire pwm
 );
     localparam DUTY_WIDTH = PWM_WIDTH + FRAC_WIDTH;
     localparam PHASE_WIDTH = FRAC_WIDTH > 0 ? FRAC_WIDTH : 1;
@@ -205,83 +204,78 @@ module pwm_core #(
         end
     end
 
-    genvar ch, bit_index;
+    reg [DUTY_WIDTH-1:0] duty_active;
+    reg full_active;
+    reg extra_active;
+    reg output_active;
+    reg at_threshold;
+    wire upcoming_nonzero = pending ?
+        (duty_shadow[FRAC_WIDTH +: PWM_WIDTH] != 0) :
+        !(&duty_active[FRAC_WIDTH +: PWM_WIDTH]);
+    wire upcoming_full = pending ? full_shadow : full_active;
+    wire [PWM_WIDTH-1:0] integer_duty = duty_active[FRAC_WIDTH +: PWM_WIDTH];
+    wire threshold_match = counter == integer_duty;
+    wire [PWM_WIDTH-1:0] duty_preceding;
+    assign duty_preceding[0] = ~duty_shadow[FRAC_WIDTH];
+    wire upcoming_extra;
+    genvar bit_index;
     generate
-        for (ch = 0; ch < NUM_CHANNELS; ch = ch + 1) begin : g_channel
-            reg [DUTY_WIDTH-1:0] duty_active;
-            reg full_active;
-            reg extra_active;
-            reg output_active;
-            reg at_threshold;
-            wire [DUTY_WIDTH-1:0] shadow =
-                duty_shadow[ch*DUTY_WIDTH +: DUTY_WIDTH];
-            wire upcoming_nonzero = pending ?
-                (shadow[FRAC_WIDTH +: PWM_WIDTH] != 0) :
-                !(&duty_active[FRAC_WIDTH +: PWM_WIDTH]);
-            wire upcoming_full = pending ? full_shadow[ch] : full_active;
-            wire [PWM_WIDTH-1:0] integer_duty = duty_active[FRAC_WIDTH +: PWM_WIDTH];
-            wire threshold_match = counter == integer_duty;
-            wire [PWM_WIDTH-1:0] duty_preceding;
-            assign duty_preceding[0] = ~shadow[FRAC_WIDTH];
-            for (bit_index = 1; bit_index < PWM_WIDTH;
-                 bit_index = bit_index + 1) begin : g_duty_preceding
-                assign duty_preceding[bit_index] =
-                    shadow[FRAC_WIDTH+bit_index] ^
-                    ~(|shadow[FRAC_WIDTH +: bit_index]);
+        for (bit_index = 1; bit_index < PWM_WIDTH;
+             bit_index = bit_index + 1) begin : g_duty_preceding
+            assign duty_preceding[bit_index] =
+                duty_shadow[FRAC_WIDTH+bit_index] ^
+                ~(|duty_shadow[FRAC_WIDTH +: bit_index]);
+        end
+        if (FRAC_WIDTH > 0) begin : g_fraction
+            wire [FRAC_WIDTH-1:0] reversed_phase;
+            wire [FRAC_WIDTH-1:0] fraction = pending ?
+                duty_shadow[FRAC_WIDTH-1:0] : duty_active[FRAC_WIDTH-1:0];
+            for (bit_index = 0; bit_index < FRAC_WIDTH;
+                 bit_index = bit_index + 1) begin : g_reverse
+                assign reversed_phase[bit_index] =
+                    upcoming_phase[FRAC_WIDTH-1-bit_index];
             end
-            wire upcoming_extra;
-            if (FRAC_WIDTH > 0) begin : g_fraction
-                wire [FRAC_WIDTH-1:0] reversed_phase;
-                wire [FRAC_WIDTH-1:0] fraction = pending ?
-                    shadow[FRAC_WIDTH-1:0] : duty_active[FRAC_WIDTH-1:0];
-                for (bit_index = 0; bit_index < FRAC_WIDTH;
-                     bit_index = bit_index + 1) begin : g_reverse
-                    assign reversed_phase[bit_index] =
-                        upcoming_phase[FRAC_WIDTH-1-bit_index];
-                end
-                assign upcoming_extra = (fraction & fraction_mask) >
-                    (reversed_phase & fraction_mask);
-                always @(posedge clk) begin
-                    if (load_config && !stop)
-                        duty_active[FRAC_WIDTH-1:0] <= shadow[FRAC_WIDTH-1:0];
-                end
-            end else begin : g_integer_only
-                assign upcoming_extra = 1'b0;
-            end
-
+            assign upcoming_extra = (fraction & fraction_mask) >
+                (reversed_phase & fraction_mask);
             always @(posedge clk) begin
-                if (load_config && !stop) begin
-                    duty_active[FRAC_WIDTH +: PWM_WIDTH] <= duty_preceding;
-                    full_active <= full_shadow[ch];
-                end
+                if (load_config && !stop)
+                    duty_active[FRAC_WIDTH-1:0] <= duty_shadow[FRAC_WIDTH-1:0];
             end
-
-            // One equality comparator per channel, delayed by one tick for a
-            // fractional extension. Seed I=0 at the boundary for one-tick pulses.
-            // Rollover wins over clearing, so I+extra saturates without overflow.
-            // Comparator/dither data is seeded at the same START boundary.
-            always @(posedge clk) begin
-                if (boundary && !stop) begin
-                    extra_active <= upcoming_extra;
-                    at_threshold <= !upcoming_nonzero;
-                end else if (running && tick && !stop) begin
-                    at_threshold <= threshold_match;
-                end
-            end
-
-            always @(posedge clk or negedge rst_n) begin
-                if (!rst_n) begin
-                    output_active <= 0;
-                end else if (stop) begin
-                    output_active <= 0;
-                end else if (boundary) begin
-                    output_active <= upcoming_full || upcoming_nonzero || upcoming_extra;
-                end else if (running && tick) begin
-                    if (!full_active && (extra_active ? at_threshold : threshold_match))
-                        output_active <= 0;
-                end
-            end
-            assign pwm[ch] = output_active;
+        end else begin : g_integer_only
+            assign upcoming_extra = 1'b0;
         end
     endgenerate
+
+    always @(posedge clk) begin
+        if (load_config && !stop) begin
+            duty_active[FRAC_WIDTH +: PWM_WIDTH] <= duty_preceding;
+            full_active <= full_shadow;
+        end
+    end
+
+    // Delay the equality comparator by one tick for a fractional extension.
+    // Seed I=0 at the boundary for one-tick pulses. Rollover wins over clearing,
+    // so I+extra saturates without overflow. START seeds comparator/dither data.
+    always @(posedge clk) begin
+        if (boundary && !stop) begin
+            extra_active <= upcoming_extra;
+            at_threshold <= !upcoming_nonzero;
+        end else if (running && tick && !stop) begin
+            at_threshold <= threshold_match;
+        end
+    end
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            output_active <= 0;
+        end else if (stop) begin
+            output_active <= 0;
+        end else if (boundary) begin
+            output_active <= upcoming_full || upcoming_nonzero || upcoming_extra;
+        end else if (running && tick) begin
+            if (!full_active && (extra_active ? at_threshold : threshold_match))
+                output_active <= 0;
+        end
+    end
+    assign pwm = output_active;
 endmodule

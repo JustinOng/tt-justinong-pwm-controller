@@ -5,8 +5,7 @@
 module tt_um_justinong_pwm_controller #(
     parameter PWM_WIDTH = 16,
     parameter FRAC_WIDTH = 4,
-    parameter ENABLE_TICK_DIV = 0,
-    parameter NUM_CHANNELS = 1
+    parameter ENABLE_TICK_DIV = 0
 ) (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -22,7 +21,7 @@ module tt_um_justinong_pwm_controller #(
     localparam [PWM_WIDTH-1:0] RESET_PERIOD =
         {PWM_WIDTH{1'b1}} >> (PWM_WIDTH > 8 ? PWM_WIDTH-8 : 0);
     localparam [31:0] CAPABILITIES =
-        PWM_WIDTH | (FRAC_WIDTH << 6) | (NUM_CHANNELS << 10) |
+        PWM_WIDTH | (FRAC_WIDTH << 6) | (1 << 10) |
         (3 << 14) | (1 << 17) | (ENABLE_TICK_DIV << 18);
 
     wire reset_n = rst_n && ena;
@@ -85,23 +84,21 @@ module tt_um_justinong_pwm_controller #(
     // Header decoding settles many reference clocks before payload completion.
     // Register it so address shifting cannot feed the PWM stop/load critical path.
     reg [8:0] register_select;
-    reg [NUM_CHANNELS-1:0] duty_select;
+    reg duty_select;
     integer decode_index;
     always @(posedge clk) begin
         for (decode_index = 0; decode_index < 9; decode_index = decode_index + 1)
             register_select[decode_index] <= address == decode_index[6:0];
-        for (decode_index = 0; decode_index < NUM_CHANNELS; decode_index = decode_index + 1)
-            duty_select[decode_index] <= address == 7'h10 + decode_index[6:0];
+        duty_select <= address == 7'h10;
     end
 
     reg [PWM_WIDTH-1:0] period_shadow;
-    reg [DUTY_WIDTH-1:0] duty_shadow [0:NUM_CHANNELS-1];
-    reg [NUM_CHANNELS-1:0] full_shadow;
+    reg [DUTY_WIDTH-1:0] duty_shadow;
+    reg full_shadow;
     reg [DEPTH_WIDTH-1:0] depth_shadow;
     reg [2:0] tick_exp;
-    wire [NUM_CHANNELS*DUTY_WIDTH-1:0] duty_bus;
     reg running, pending;
-    wire [NUM_CHANNELS-1:0] pwm;
+    wire pwm;
     wire command_write = write_strobe && register_select[2];
     wire clock_write = write_strobe && register_select[3];
     wire fault_event = pll_enable && pll_failed;
@@ -239,54 +236,35 @@ module tt_um_justinong_pwm_controller #(
 
     pwm_core #(
         .PWM_WIDTH(PWM_WIDTH), .FRAC_WIDTH(FRAC_WIDTH),
-        .ENABLE_TICK_DIV(ENABLE_TICK_DIV), .NUM_CHANNELS(NUM_CHANNELS)
+        .ENABLE_TICK_DIV(ENABLE_TICK_DIV)
     ) core (
         .clk(pwm_clk), .rst_n(pwm_reset_n),
         .start(request_event && !core_running),
         .stop(1'b0), .commit(request_event && core_running),
-        .period_shadow(period_shadow), .duty_shadow(duty_bus),
+        .period_shadow(period_shadow), .duty_shadow(duty_shadow),
         .full_shadow(full_shadow), .depth_shadow({{(4-DEPTH_WIDTH){1'b0}}, depth_shadow}),
         .tick_exp(tick_exp), .running(core_running), .pending(core_pending), .pwm(pwm)
     );
-    genvar channel;
-    generate
-        for (channel = 0; channel < NUM_CHANNELS; channel = channel + 1) begin : g_duty_bus
-            assign duty_bus[channel*DUTY_WIDTH +: DUTY_WIDTH] =
-                duty_shadow[channel];
-        end
-    endgenerate
 
-    integer i;
     always @(posedge clk or negedge ref_reset_n) begin
         if (!ref_reset_n) begin
             period_shadow <= RESET_PERIOD;
             full_shadow <= 0;
             depth_shadow <= 0;
             tick_exp <= 0;
-            for (i = 0; i < NUM_CHANNELS; i = i + 1)
-                duty_shadow[i] <= 0;
+            duty_shadow <= 0;
         end else if (write_strobe) begin
             if (register_select[4])
                 period_shadow <= write_data[PWM_WIDTH-1:0];
             if (register_select[5])
-                full_shadow <= write_data[NUM_CHANNELS-1:0];
+                full_shadow <= write_data[0];
             if (register_select[7])
                 depth_shadow <= write_data[DEPTH_WIDTH-1:0];
             if (register_select[8])
                 tick_exp <= ENABLE_TICK_DIV != 0 ? write_data[2:0] : 3'b0;
-            for (i = 0; i < NUM_CHANNELS; i = i + 1)
-                if (duty_select[i])
-                    duty_shadow[i] <= write_data[DUTY_WIDTH-1:0];
+            if (duty_select)
+                duty_shadow <= write_data[DUTY_WIDTH-1:0];
         end
-    end
-
-    integer read_channel;
-    reg [DUTY_WIDTH-1:0] duty_read;
-    always @* begin
-        duty_read = 0;
-        for (read_channel = 0; read_channel < NUM_CHANNELS; read_channel = read_channel + 1)
-            duty_read = duty_read | (duty_shadow[read_channel] &
-                {DUTY_WIDTH{duty_select[read_channel]}});
     end
 
     always @* begin
@@ -296,11 +274,11 @@ module tt_um_justinong_pwm_controller #(
              {32{register_select[1]}}) |
             ({27'b0, clock_config} & {32{register_select[3]}}) |
             ({{(32-PWM_WIDTH){1'b0}}, period_shadow} & {32{register_select[4]}}) |
-            ({{(32-NUM_CHANNELS){1'b0}}, full_shadow} & {32{register_select[5]}}) |
+            ({31'b0, full_shadow} & {32{register_select[5]}}) |
             (CAPABILITIES & {32{register_select[6]}}) |
             ({{(32-DEPTH_WIDTH){1'b0}}, depth_shadow} & {32{register_select[7]}}) |
             ({29'b0, tick_exp} & {32{register_select[8]}}) |
-            {{(32-DUTY_WIDTH){1'b0}}, duty_read};
+            ({{(32-DUTY_WIDTH){1'b0}}, duty_shadow} & {32{duty_select}});
     end
 
     // Diagnostic only: blank the selected clock during every transition.
@@ -327,8 +305,7 @@ module tt_um_justinong_pwm_controller #(
     assign uio_out[1] = lock_status;
 `endif
 
-    assign uo_out = {{(8-NUM_CHANNELS){1'b0}}, pwm} &
-                    {8{reset_n && pwm_release && pwm_reset_n}};
+    assign uo_out = {7'b0, (pwm && reset_n && pwm_release && pwm_reset_n)};
     assign uio_out[7:3] = {3'b0, (pll_fault && reset_n && ref_reset_n),
                          (pending && reset_n && ref_reset_n)};
     assign uio_out[0] = miso && reset_n && ref_reset_n;

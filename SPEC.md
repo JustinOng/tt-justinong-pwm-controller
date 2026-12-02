@@ -14,13 +14,12 @@ Revision 0.3 resolves lifecycle, clock-control and SPI timing ambiguities using 
 ## Current implementation profile
 
 The original eight-channel objectives and target tables below are historical
-design goals, not a guarantee that every profile fits a tile. The current RTL
-supports `NUM_CHANNELS=1..8`; the production 1×1 profile is
-`NUM_CHANNELS=1`, `PWM_WIDTH=16`, and `FRAC_WIDTH=4`, with an integrated
+design goals. The current RTL implements one PWM channel; the production
+1×1 profile uses `PWM_WIDTH=16` and `FRAC_WIDTH=4`, with an integrated
 experimental ADPLL supporting ×2/×4/×8. Current signoff results are in README.md.
-Where requirements below describe eight active channels, apply them to all
-implemented channels; eight-channel acceptance applies only if that profile
-is selected and physically fits.
+Requirements below describing eight active channels apply to the single
+implemented channel; historical eight-channel targets are not supported RTL
+configurations.
 
 ---
 
@@ -183,14 +182,8 @@ The SPI controller shall remain operational independently of the PLL.
 
 | Pin | Signal |
 |---|---|
-| `uo_out[0]` | PWM channel 0, if implemented; otherwise zero |
-| `uo_out[1]` | PWM channel 1, if implemented; otherwise zero |
-| `uo_out[2]` | PWM channel 2, if implemented; otherwise zero |
-| `uo_out[3]` | PWM channel 3, if implemented; otherwise zero |
-| `uo_out[4]` | PWM channel 4, if implemented; otherwise zero |
-| `uo_out[5]` | PWM channel 5, if implemented; otherwise zero |
-| `uo_out[6]` | PWM channel 6, if implemented; otherwise zero |
-| `uo_out[7]` | PWM channel 7, if implemented; otherwise zero |
+| `uo_out[0]` | PWM channel 0 |
+| `uo_out[7:1]` | Unused; always zero |
 
 ## 4.4 Bidirectional pins
 
@@ -224,7 +217,6 @@ The PWM core shall be parameterised using the following constants:
 ```verilog
 parameter PWM_WIDTH       = 16;
 parameter FRAC_WIDTH      = 4;
-parameter NUM_CHANNELS    = 1; // Default experimental 1x1 profile
 parameter ENABLE_TICK_DIV = 0;
 ```
 
@@ -234,9 +226,9 @@ The combined integer and fractional duty-cycle width shall not exceed the 32-bit
 
 The implementation shall support reduced counter and fractional widths without changing the external SPI protocol.
 
-Legal synthesis parameters shall be `1 <= PWM_WIDTH <= 32`, `0 <= FRAC_WIDTH <= 8`, `PWM_WIDTH + FRAC_WIDTH <= 32`, and `1 <= NUM_CHANNELS <= 8`. `ENABLE_TICK_DIV` shall be zero or one. Other profiles do not inherit the default profile's physical-fit or timing result. Production acceptance still requires the minimum widths in Section 23.
+Legal synthesis parameters shall be `1 <= PWM_WIDTH <= 32`, `0 <= FRAC_WIDTH <= 8`, and `PWM_WIDTH + FRAC_WIDTH <= 32`. `ENABLE_TICK_DIV` shall be zero or one. Other width/divider profiles do not inherit the default profile's physical-fit or timing result. Production acceptance still requires the minimum widths in Section 23.
 
-With `FRAC_WIDTH=0`, the dither counter and fractional logic shall be omitted and only depth zero shall be used. The period reset value shall be `min(255, 2^PWM_WIDTH - 1)`. Channel banks shall contain `NUM_CHANNELS` entries; this parameter does not change the SPI register map.
+With `FRAC_WIDTH=0`, the dither counter and fractional logic shall be omitted and only depth zero shall be used. The period reset value shall be `min(255, 2^PWM_WIDTH - 1)`. The single channel has one shadow and one active duty register.
 
 ## 5.2 Global counter
 
@@ -298,9 +290,9 @@ All implemented channels shall share the same PWM frequency.
 Each channel shall contain an active and shadow duty-cycle register.
 
 ```verilog
-reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_shadow [0:NUM_CHANNELS-1];
+reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_shadow;
 
-reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_active [0:NUM_CHANNELS-1];
+reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_active;
 ```
 
 The shadow register shall contain the next requested brightness value.
@@ -1012,15 +1004,9 @@ Read data shall be captured after decoding the command header and returned durin
 | `0x08` | `TICK_DIV_CONFIG` | RW | `0x00000000` |
 | `0x09–0x0F` | Reserved | — | Zero |
 | `0x10` | `DUTY_SHADOW_0` | RW | Zero |
-| `0x11` | `DUTY_SHADOW_1` | RW | Zero |
-| `0x12` | `DUTY_SHADOW_2` | RW | Zero |
-| `0x13` | `DUTY_SHADOW_3` | RW | Zero |
-| `0x14` | `DUTY_SHADOW_4` | RW | Zero |
-| `0x15` | `DUTY_SHADOW_5` | RW | Zero |
-| `0x16` | `DUTY_SHADOW_6` | RW | Zero |
-| `0x17` | `DUTY_SHADOW_7` | RW | Zero |
+| `0x11–0x17` | Reserved | — | Zero |
 
-For `NUM_CHANNELS=N`, only duty addresses `0x10` through `0x10+N-1` are implemented. Addresses in the remaining portion of `0x10–0x17` read zero and ignore writes. `FULL_DUTY_SHADOW` bits at indices `N..7` are ignored, and `uo_out[N..7]` are zero. `CAPABILITIES[13:10]` reports `N` for host discovery. `DEVICE_ID` remains `0x50574D38` for every channel count.
+Only duty address `0x10` is implemented. Addresses `0x11–0x17` read zero and ignore writes. `FULL_DUTY_SHADOW` bits 7:1 are ignored and read zero, and `uo_out[7:1]` are zero. `CAPABILITIES[13:10]` reports one channel. `DEVICE_ID` remains `0x50574D38`.
 
 Undefined register addresses shall read as zero.
 
@@ -1118,9 +1104,9 @@ All values representable by the implemented counter width shall be supported.
 
 Address: `0x05`
 
-Bits 7:0 correspond to PWM channels 7:0. Bits for channels not implemented by the selected `NUM_CHANNELS` value shall be ignored.
+Bit 0 controls PWM channel 0. Bits 7:1 are ignored and read zero.
 
-Setting an implemented channel bit shall force that channel to continuously high output after the next configuration commit.
+Setting bit 0 shall force the output continuously high after the next configuration commit.
 
 ## 14.6 `CAPABILITIES`
 
@@ -1130,14 +1116,14 @@ Address: `0x06`
 |---|---|
 | 5:0 | Implemented physical PWM counter width |
 | 9:6 | Implemented fractional duty width |
-| 13:10 | Number of PWM channels |
+| 13:10 | Number of PWM channels; always one |
 | 16:14 | Maximum PLL multiplier exponent |
 | 17 | PLL implemented |
 | 18 | Tick divider implemented |
 | 19 | Channel dither phase offsets implemented |
 | 31:20 | Reserved |
 
-This register shall allow host software to discover the actual fabricated hardware capabilities. The channel count field reports `NUM_CHANNELS`, allowing the host to discover which duty registers and outputs are implemented.
+This register shall allow host software to discover the actual fabricated hardware capabilities. The channel count field always reports one; only duty register `0x10` and PWM output `uo_out[0]` are implemented.
 
 ## 14.7 `DITHER_CONFIG_SHADOW`
 
@@ -1178,7 +1164,7 @@ In the default divider-free profile, this register reads zero and ignores writes
 
 Addresses: `0x10–0x17`
 
-Only addresses `0x10` through `0x10+NUM_CHANNELS-1` are implemented. Absent-channel addresses read zero and ignore writes.
+Only address `0x10` is implemented. Addresses `0x11–0x17` read zero and ignore writes.
 
 The duty-cycle registers shall use the fixed-point representation defined in Section 6.
 
@@ -1610,7 +1596,7 @@ The final supported PWM clock frequency and PLL operating range shall be determi
 
 The controller shall provide:
 
-- One through eight independent PWM channels, as reported by `CAPABILITIES`; acceptance uses the channel count of the selected implementation profile.
+- One PWM channel, as reported by `CAPABILITIES`.
 - At least a 12-bit physical PWM counter.
 - At least three fractional duty bits.
 - Shared global PWM and dither counters.
@@ -1625,7 +1611,7 @@ The integrated PLL may remain experimental, provided its failure cannot interfer
 
 ## 23.2 Target implementation
 
-The following eight-channel target preserves the original project objective. It is not a claim that the eight-channel profile fits a 1×1 tile; the current 1×1 physical-build profile uses one channel.
+The following eight-channel target preserves the original project objective as historical context only. The current RTL implements one channel and does not support this target.
 
 ```text
 PWM channels:          8

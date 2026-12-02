@@ -2,16 +2,16 @@
 
 # PLL-clocked PWM controller
 
-The default 1×1 profile implements one channel with a 16-bit counter and four
-fractional bits, without the optional tick divider: one selected-clock cycle
-is one PWM tick. The RTL supports 1–8 channels; other profiles do not inherit
-the default profile's physical-fit result.
+The controller implements one channel. The default 1×1 profile uses a 16-bit
+counter and four fractional bits, without the optional tick divider:
+one selected-clock cycle is one PWM tick. Other width/divider profiles do not
+inherit the default profile's physical-fit result.
 
 SPI and supervision use external `clk`. An integrated experimental GF180
 all-digital PLL supplies ×2/×4/×8 PWM clocks. Reset selects reference-clock
 bypass. Hardware bypass and PLL faults stop PWM, cancel transfers, and recover
-without waiting for an oscillator edge. `CAPABILITIES` reports the compiled
-channel count, PLL hardware, maximum multiplier exponent, and tick divider.
+without waiting for an oscillator edge. `CAPABILITIES` reports one channel,
+PLL hardware, maximum multiplier exponent, and tick divider.
 
 See [the datasheet](docs/info.md) for pin assignments, SPI timing and startup.
 Run the pin-level cocotb regression with:
@@ -21,16 +21,9 @@ python3 -m pip install -r test/requirements.txt
 make -C test
 ```
 
-RTL parameters support `1 <= NUM_CHANNELS <= 8`, `1 <= PWM_WIDTH <= 32`,
-`0 <= FRAC_WIDTH <= 8`, `PWM_WIDTH + FRAC_WIDTH <= 32`, and
-`ENABLE_TICK_DIV` zero or one (default zero). For example, test two or eight channels with:
-
-```sh
-make -C test -B NUM_CHANNELS=2
-make -C test -B NUM_CHANNELS=8
-```
-
-Other supported widths can also be selected, for example:
+RTL parameters support `1 <= PWM_WIDTH <= 32`, `0 <= FRAC_WIDTH <= 8`,
+`PWM_WIDTH + FRAC_WIDTH <= 32`, and `ENABLE_TICK_DIV` zero or one (default zero).
+Other supported widths can be selected, for example:
 `make -C test -B PWM_WIDTH=4 FRAC_WIDTH=0 ENABLE_TICK_DIV=0`.
 
 ## Physical validation
