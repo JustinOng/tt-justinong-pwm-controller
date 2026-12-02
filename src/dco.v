@@ -5,7 +5,7 @@
 `default_nettype none
 
 // GF180 DCO: four fixed dlyc cells and 0..15 extra dlyb cells.
-// Selection is Gray-coded and captured after a dlyd guard delay, when adjacent
+// Selection is Gray-coded and captured after a dlyc guard delay, when adjacent
 // taps have settled to the same level. Never switch a binary mux word directly.
 module dco (
     input  wire       enable,
@@ -101,7 +101,7 @@ module dco (
     (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__inv_1 ring_inv2 (
         .I(ring_stage[1]), .ZN(ring_stage[2])
     );
-    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__dlyd_1 tuning_guard (
+    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__dlyc_1 tuning_guard (
         .I(ring_stage[2]), .Z(guard_clock)
     );
     (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__buf_2 clock_driver (
@@ -117,7 +117,9 @@ module dco (
     // This nominal model is topology-based, not a characterized PVT bound.
     reg sim_clock;
     initial sim_clock = 1'b0;
-    assign #3.377 guard_clock = sim_clock;
+    // The physical guard is fed by ring_stage[2], inverted relative to
+    // ring_stage[1] at the clock output. It starts high in the stopped ring.
+    assign #2.36 guard_clock = ~sim_clock;
     wire [3:0] selected_delay = {tune_active[3], ^tune_active[3:2],
                                ^tune_active[3:1], ^tune_active};
     always begin

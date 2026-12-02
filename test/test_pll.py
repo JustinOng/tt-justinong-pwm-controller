@@ -2,7 +2,7 @@
 """PLL integration tests using the external SPI and clock-monitor pins."""
 import cocotb
 from cocotb.handle import Force, Release
-from cocotb.triggers import ValueChange, Timer
+from cocotb.triggers import FallingEdge, RisingEdge, ValueChange, Timer
 
 from test import setup, cycles
 
@@ -93,11 +93,80 @@ async def pll_x8_nominal(dut):
     await acquire_and_check(dut, exponent, ref_period_ns)
 
 @cocotb.test()
+async def pll_phase_sampler_uses_one_settled_pair(dut):
+    """PFD reset overlap means the edges paired and requests no tap move."""
+    await setup(dut)
+    pll = dut.user_project.pll
+    up, down, tune = pll.pfd_up, pll.pfd_down, pll.tune_word
+
+    async def sample():
+        await FallingEdge(dut.clk)
+        await Timer(1, unit="ns")
+        return tuple(int(signal.value) for signal in
+                     (pll.phase_window_good, pll.phase_lag, pll.phase_lead))
+
+    good, unmatched, lag, lead = (1, 0, 0), (0, 0, 0), (0, 1, 0), (0, 0, 1)
+    up.value = Force(0)
+    down.value = Force(0)
+    tune.value = Force(8)
+    try:
+        assert await sample() == good
+        previous = good
+        for raw_up, raw_down, expected in (
+            (1, 1, good), (1, 0, lag), (0, 1, lead), (0, 0, good)
+        ):
+            up.value = Force(raw_up)
+            down.value = Force(raw_down)
+            assert await sample() == previous
+            assert await sample() == expected
+            previous = expected
+
+        for raw_up, raw_down, rail in ((1, 0, 0), (0, 1, 15)):
+            up.value = Force(raw_up)
+            down.value = Force(raw_down)
+            tune.value = Force(rail)
+            await sample()
+            assert await sample() == unmatched
+    finally:
+        up.value = Release()
+        down.value = Release()
+        tune.value = Release()
+
+
+@cocotb.test()
 async def pll_off_grid_phase_correction(dut):
-    """An off-grid target requires the PFD/loop to correct from code 8."""
+    """An off-grid target changes taps through the guarded Gray crossing."""
+    pll = dut.user_project.pll
+
+    async def capture_taps(signal, words, output_levels=None):
+        await RisingEdge(pll.pll_enable)
+        words.append(int(signal.value))
+        while True:
+            await ValueChange(signal)
+            words.append(int(signal.value))
+            if output_levels is not None:
+                output_levels.append(int(pll.dco.sim_clock.value))
+
+    source, active, update_levels = [], [], []
+    source_task = cocotb.start_soon(capture_taps(pll.tune_gray, source))
+    active_task = cocotb.start_soon(
+        capture_taps(pll.dco.tune_active, active, update_levels)
+    )
     exponent = 2
     ref_period_ns = PLL_PERIOD_NS * (1 << exponent) * 0.93
-    await acquire_and_check(dut, exponent, ref_period_ns)
+    try:
+        await acquire_and_check(dut, exponent, ref_period_ns)
+    finally:
+        source_task.cancel()
+        active_task.cancel()
+
+    gray_taps = [tap ^ (tap >> 1) for tap in range(16)]
+    assert active[:2] == [gray_taps[8], gray_taps[7]]
+    assert not any(update_levels), "active taps must switch after oscillator falling edges"
+    assert active == source[:len(active)]
+    assert len(source) - len(active) <= 1
+    for previous, current in zip(source, source[1:]):
+        assert abs(gray_taps.index(previous) - gray_taps.index(current)) == 1
 
 
 async def fail_and_recover(dut, stuck_value, before_lock):
@@ -151,9 +220,16 @@ async def pll_live_out_of_range_times_out(dut):
     # The model cannot generate the requested 100 MHz. Activity continues,
     # so recovery must use the acquisition watchdog, not the missing-edge test.
     dev = await setup(dut, period_ns=20)
+    await dev.write(5, 1)
     await dev.write(3, PLL_CONFIG[1])
+    # Deliberately violate CLOCK_BUSY: neither action may defeat isolation
+    # or prevent the already-running acquisition watchdog from recovering.
+    await dev.write(2, 1)
+    await cycles(8)
+    assert not int(dut.uo_out.value) & 9  # no PWM output or pending transfer
+    await dev.write(3, 1)
     await cycles(2048)
-    assert await dev.read(1) & 0x52 == 0x40  # still acquiring, not faulted/locked
+    assert await dev.read(1) & 0x5B == 0x40  # busy, unlocked, still isolated
     await cycles(2048)
     status = await dev.read(1)
     assert status & 0x56 == 0x14  # watchdog fault, recovered bypass, not busy/locked
@@ -161,7 +237,6 @@ async def pll_live_out_of_range_times_out(dut):
     assert int(dut.uo_out.value) & 0x1B == 0x10
     assert await dev.read(3) == 0x11  # bypass with monitor setting preserved
     assert await dev.read(0) == 0x50574D38
-    await dev.write(5, 1)
     await dev.start()
     assert int(dut.uo_out.value) & 1 == 1
     await dev.stop()
@@ -173,6 +248,26 @@ async def pll_stuck_high_after_lock_recovers(dut):
 @cocotb.test()
 async def pll_stuck_low_after_lock_recovers(dut):
     await fail_and_recover(dut, 0, before_lock=False)
+
+
+@cocotb.test()
+async def pll_fault_during_clock_change_overrides_host_config(dut):
+    """Faults must be latched even if a host clock change began isolation."""
+    dev = await setup(dut, period_ns=PLL_PERIOD_NS * 2)
+    await dev.write(3, PLL_CONFIG[1])
+    await wait_for_pll_status(dev, True)
+    project = dut.user_project
+    failed = project.pll.failed_state
+    host_write = cocotb.start_soon(dev.write(3, PLL_CONFIG[1]))
+    await RisingEdge(project.clock_busy)
+    failed.value = Force(1)
+    try:
+        await cycles(4)
+    finally:
+        failed.value = Release()
+    await host_write
+    assert await wait_for_pll_status(dev, False) == 0x14
+    assert await dev.read(3) == 0x11
 
 
 @cocotb.test()

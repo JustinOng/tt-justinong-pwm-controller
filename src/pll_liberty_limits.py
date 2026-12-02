@@ -1,20 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Conservative full-table async-reset limits for the exact signoff Liberty cells.
-
-Recovery is not monotonic in reset or clock slew in the GF180 libraries. Taking
-its maximum over every characterized table entry avoids combining a late arrival
-with an optimistically chosen recovery slew. Include the zero-slew boundary
-extrapolation as well; the resulting bound covers the entire 0..3 ns envelope.
-"""
+"""Envelope reset and clock checks on the exact signoff Liberty cell pins."""
 import argparse
 import math
 import re
+from bisect import bisect_left
 from pathlib import Path
 
 
-# Ignore braces in quoted strings and comments while finding a Liberty group.
-TOKENS = re.compile(r'"(?:\\.|[^"\\])*"|/\*[\s\S]*?\*/|//[^\n]*|[{}]')
+# Liberty strings can use backslash-newline continuations inside tables.
+# Treat them as part of the quoted token when tracking nested braces.
+TOKENS = re.compile(r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*|[{}]', re.S)
 NUMBER = re.compile(r'[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?')
+IDENTIFIER = r"[A-Za-z0-9_]+"
+TEMPLATE_VARIABLES = {"constrained_pin_transition", "related_pin_transition",
+                      "input_net_transition"}
 
 
 def group_body(text, start):
@@ -30,94 +29,203 @@ def group_body(text, start):
     raise ValueError("Unterminated Liberty group")
 
 
-def recovery_bound(arc):
-    bounds = []
-    for match in re.finditer(r'\b(?:rise|fall)_constraint\s*\([^)]*\)\s*\{', arc):
-        table = group_body(arc, match.start())
-        axes = []
-        for dimension in (1, 2):
-            index = re.search(rf'\bindex_{dimension}\s*\((.*?)\)\s*;', table, re.S)
-            if not index:
-                raise ValueError("Recovery table lacks explicit two-dimensional indices")
-            axis = [float(number) for number in NUMBER.findall(index[1])]
-            if not all(map(math.isfinite, axis)):
-                raise ValueError("Nonfinite recovery axis")
-            if len(axis) < 2 or axis[0] < 0 or axis[-1] < 3 or any(
-                    right <= left for left, right in zip(axis, axis[1:])):
-                raise ValueError("Recovery axis does not cover the slew envelope")
-            axes.append(axis)
-        values = [float(number)
-                  for group in re.findall(r'\bvalues\s*\((.*?)\)\s*;', table, re.S)
-                  for number in NUMBER.findall(group)]
-        if not all(map(math.isfinite, values)):
-            raise ValueError("Nonfinite recovery table")
-        x, y = axes
-        if len(values) != len(x) * len(y):
-            raise ValueError("Malformed recovery table dimensions")
-        rows = [values[start:start + len(y)] for start in range(0, len(values), len(y))]
-        # Piecewise bilinear tables reach their extrema at grid/boundary
-        # vertices. Add the x=0 row and y=0 column, including their intersection.
-        fraction = -x[0] / (x[1] - x[0])
-        rows.append([a + fraction * (b - a) for a, b in zip(rows[0], rows[1])])
-        fraction = -y[0] / (y[1] - y[0])
-        bounds.extend(value for row in rows for value in row)
-        bounds.extend(row[0] + fraction * (row[1] - row[0]) for row in rows)
-    if not bounds:
-        raise ValueError("Missing recovery constraint table")
+def groups(text, kind):
+    """Yield named groups of this kind, without descending into other groups."""
+    tail = 0
+    for token in TOKENS.finditer(text):
+        if token.start() < tail or token[0] != "{":
+            continue
+        header = re.search(rf'\b{kind}\s*\(\s*"?({IDENTIFIER})?"?\s*\)\s*$',
+                           text[tail:token.start()])
+        body = group_body(text, token.start())
+        tail = token.start() + len(body) + 2
+        if header:
+            yield header[1], body
+
+
+def attr(text, name):
+    match = re.search(rf'\b{name}\s*:\s*(?:"([^"]*)"|([^;\s]+))\s*;', text)
+    return (match[1] if match[1] is not None else match[2]) if match else None
+
+
+def numbers(text):
+    fields = [field.strip() for field in text.replace("\\", "").split(",")]
+    if not all(NUMBER.fullmatch(field) for field in fields):
+        raise ValueError(f"Invalid Liberty numbers: {text}")
+    values = [float(field) for field in fields]
+    if not all(map(math.isfinite, values)):
+        raise ValueError("Nonfinite Liberty table entry")
+    return values
+
+
+def quoted_rows(table, name):
+    group = re.search(rf'\b{name}\s*\((.*?)\)\s*;', table, re.S)
+    if not group:
+        raise ValueError(f"Missing Liberty {name}")
+    rows = re.findall(r'"([^"]*)"', group[1])
+    if not rows or re.sub(r'"[^"]*"|[\s,\\]', "", group[1]):
+        raise ValueError(f"Invalid Liberty {name}")
+    return [numbers(row) for row in rows]
+
+
+def slew_vertices(axis, slew):
+    # The upper limit can be inside a table segment. The lower limit can
+    # require extrapolation, as in OpenSTA's NLDM table interpolation.
+    hi = max(1, bisect_left(axis, slew))
+    yield 0, 1, -axis[0] / (axis[1] - axis[0])
+    for index in range(hi):
+        if axis[index] <= slew:
+            yield index, index, 0.0
+    yield hi - 1, hi, (slew - axis[hi - 1]) / (axis[hi] - axis[hi - 1])
+
+
+def interpolate(axis, values, slew):
+    return [values[left] + fraction * (values[right] - values[left])
+            for left, right, fraction in slew_vertices(axis, slew)]
+
+
+def constraint_bound(template, table, templates, slew):
+    rows = quoted_rows(table, "values")
+    if template == "scalar":
+        if len(rows) != 1 or len(rows[0]) != 1 or re.search(r'\bindex_\d+\b', table):
+            raise ValueError("Malformed scalar constraint")
+        return rows[0][0]
+
+    variables = templates.get(template, ())
+    if not 1 <= len(variables) <= 2 or any(
+            variable not in TEMPLATE_VARIABLES for variable in variables):
+        raise ValueError(f"Unsupported constraint axes in {template}")
+    axes = []
+    for dimension in range(1, len(variables) + 1):
+        (axis,) = quoted_rows(table, f"index_{dimension}")
+        if len(axis) < 2 or axis[0] < 0 or axis[-1] < slew or any(
+                right <= left for left, right in zip(axis, axis[1:])):
+            raise ValueError("Liberty axis does not cover the slew envelope")
+        axes.append(axis)
+    if len(axes) == 1:
+        if len(rows) != 1 or len(rows[0]) != len(axes[0]):
+            raise ValueError("Malformed constraint table dimensions")
+        bounds = interpolate(axes[0], rows[0], slew)
+    else:
+        if len(rows) != len(axes[0]) or any(len(row) != len(axes[1]) for row in rows):
+            raise ValueError("Malformed constraint table dimensions")
+        # A piecewise bilinear function reaches its extrema on vertices in
+        # the closed box, including the interpolated ranges on both axes.
+        columns = zip(*(interpolate(axes[1], row, slew) for row in rows))
+        bounds = [bound for column in columns for bound in interpolate(axes[0], column, slew)]
+    if not all(map(math.isfinite, bounds)):
+        raise ValueError("Nonfinite extrapolated Liberty constraint")
     return max(bounds)
 
 
-def cell_limits(cell):
-    recovery = []
-    pulse = []
-    for match in re.finditer(r'\btiming\s*\([^)]*\)\s*\{', cell):
-        arc = group_body(cell, match.start())
-        kind = re.search(r'\btiming_type\s*:\s*(\w+)\s*;', arc)
-        if not kind:
-            continue
-        if kind[1] in ("recovery_rising", "recovery_falling"):
-            recovery.append(recovery_bound(arc))
-            continue
-        elif kind[1] == "min_pulse_width" and re.search(
-                r'\brelated_pin\s*:\s*"(?:RN|SETN)"', arc):
-            target = pulse
+def cell_limits(cell, name, templates, slew):
+    matches = [body for pin_name, body in groups(cell, "pin") if name == pin_name]
+    if len(matches) != 1:
+        raise ValueError(f"Expected one pin({name}) group, found {len(matches)}")
+    (pin,) = matches
+    if name in {"CLK", "CLKN"}:
+        limits = {"low": [], "high": [], "period": []}
+    elif name == "D":
+        limits = {"setup": []}
+    else:
+        limits = {"low": [], "recovery": [], "removal": []}
+    for key, attribute in (("low", "min_pulse_width_low"),
+                           ("high", "min_pulse_width_high"), ("period", "min_period")):
+        value = attr(pin, attribute)
+        if key in limits and value is not None:
+            (value,) = numbers(value)
+            limits[key].append(value)
+
+    for _, arc in groups(pin, "timing"):
+        kind = attr(arc, "timing_type")
+        related = attr(arc, "related_pin")
+        if name == "D":
+            if kind == "setup_rising":
+                raise ValueError("Expected falling-edge phase sampler")
+            if kind != "setup_falling":
+                continue
+            if related != "CLKN":
+                raise ValueError(f"Unsupported related phase-sampling clock: {related}")
+            required = {"rise": "setup", "fall": "setup"}
+        elif kind in {"recovery_rising", "removal_rising"} and name in {"RN", "SETN"}:
+            if related != "CLK":
+                raise ValueError(f"Unsupported related clock for {name}: {related}")
+            required = {"rise": kind.removesuffix("_rising")}
+        elif kind in {"recovery_falling", "removal_falling"} and name in {"RN", "SETN"}:
+            raise ValueError(f"Unexpected falling-edge reset constraint on {name}")
+        elif kind == "min_pulse_width":
+            if related != name:
+                raise ValueError(f"Unexpected related pulse pin for {name}: {related}")
+            required = {"fall": "low"}
+            if name in {"CLK", "CLKN"}:
+                required["rise"] = "high"
+        elif kind == "minimum_period" and name in {"CLK", "CLKN"}:
+            if related != name:
+                raise ValueError(f"Unexpected related period pin for {name}: {related}")
+            required = {"rise" if name == "CLK" else "fall": "period"}
         else:
             continue
-        for values in re.findall(r'\bvalues\s*\((.*?)\)\s*;', arc, re.S):
-            target.extend(float(number) for number in NUMBER.findall(values))
-    for match in re.finditer(r'\bpin\s*\(\s*"?(?:RN|SETN)"?\s*\)\s*\{', cell):
-        pin = group_body(cell, match.start())
-        pulse.extend(float(value) for value in re.findall(
-            r'\bmin_pulse_width_low\s*:\s*([-+\deE.]+)\s*;', pin))
-    if not recovery or not pulse or not all(map(math.isfinite, recovery + pulse)):
-        raise ValueError("Missing/nonfinite async-reset characterization")
-    return max(recovery), max(pulse)
+        for edge, key in required.items():
+            (constraint,) = groups(arc, f"{edge}_constraint")
+            limits[key].append(constraint_bound(*constraint, templates, slew))
+        if kind == "minimum_period":
+            other = "fall" if name == "CLK" else "rise"
+            for constraint in groups(arc, f"{other}_constraint"):
+                limits["period"].append(constraint_bound(*constraint, templates, slew))
+
+    if not all(limits.values()):
+        raise ValueError(f"Missing {name} characterization: "
+                         + ", ".join(key for key, values in limits.items() if not values))
+    bounds = {key: max(values) for key, values in limits.items()}
+    if any(value <= 0 for key, value in bounds.items() if key in {"low", "high", "period"}):
+        raise ValueError(f"Nonpositive {name} pulse width or period")
+    return bounds
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lib", action="append", required=True)
-    parser.add_argument("cells", nargs="+")
+    parser.add_argument("--slew", type=float, required=True)
+    parser.add_argument("pins", nargs="+")
     args = parser.parse_args()
+    if not math.isfinite(args.slew) or args.slew <= 0:
+        parser.error("positive finite --slew required")
+    pins = {}
+    for key in args.pins:
+        if not re.fullmatch(rf"{IDENTIFIER}/(?:CLK|CLKN|D|RN|SETN)", key):
+            parser.error(f"unsupported physical pin: {key}")
+        cell, pin = key.split("/")
+        pins.setdefault(cell, set()).add(pin)
+
     found = {}
     for path in args.lib:
-        text = Path(path).read_text()
-        if not re.search(r'\btime_unit\s*:\s*(?:"1ns"|1ns)\s*;', text):
+        text = TOKENS.sub(lambda m: "" if m[0].startswith(("//", "/*")) else m[0],
+                          Path(path).read_text())
+        (_, library), = groups(text, "library")
+        if attr(library, "time_unit") != "1ns":
             raise ValueError(f"Unsupported Liberty time unit: {path}")
-        for name in args.cells:
-            pattern = r'\bcell\s*\(\s*"?' + re.escape(name) + r'"?\s*\)\s*\{'
-            matches = list(re.finditer(pattern, text))
-            if not matches:
+        templates = {}
+        for name, body in groups(library, "lu_table_template"):
+            variables = re.findall(r'\bvariable_(\d+)\s*:\s*(\w+)\s*;', body)
+            if name in templates:
+                raise ValueError(f"Ambiguous Liberty template: {name}")
+            if [index for index, _ in variables] == [str(i + 1) for i in range(len(variables))]:
+                templates[name] = tuple(variable for _, variable in variables)
+        for name, cell in groups(library, "cell"):
+            if name not in pins:
                 continue
-            if len(matches) != 1 or name in found:
-                raise ValueError(f"Ambiguous Liberty cell: {name}")
-            found[name] = cell_limits(group_body(text, matches[0].start()))
-    for name in args.cells:
-        if not re.fullmatch(r"[A-Za-z0-9_]+", name) or name not in found:
-            raise ValueError(f"Missing/unsupported Liberty reset cell: {name}")
-        recovery, pulse = found[name]
-        # A flat Tcl list: identifiers and finite decimal numbers need no quoting.
-        print(name, format(recovery, ".9g"), format(pulse, ".9g"))
+            for pin in pins[name]:
+                key = f"{name}/{pin}"
+                if key in found:
+                    raise ValueError(f"Ambiguous Liberty pin: {key}")
+                try:
+                    found[key] = cell_limits(cell, pin, templates, args.slew)
+                except ValueError as error:
+                    raise ValueError(f"{path}: {key}: {error}") from error
+    for key in args.pins:
+        if key not in found:
+            raise ValueError(f"Missing Liberty pin: {key}")
+        print(key, "{", *(f"{name} {value:.17g}" for name, value in found[key].items()), "}")
 
 
 if __name__ == "__main__":

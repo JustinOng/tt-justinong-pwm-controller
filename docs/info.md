@@ -20,10 +20,15 @@ at the next rollover, preserving dither phase. The first new period uses the
 new configuration. STOP cancels pending work, forces outputs low, and retains
 shadows; the next START reinitializes all private timebase state.
 Reset or `ena=0` clears all configuration.
+Hold `rst_n=0` or `ena=0` for at least four full reference-clock periods.
+The reference clock must run during reset release; arbitrary runt reset pulses
+are outside the timing model.
 
 The integrated experimental ADPLL supports ×2/×4/×8 clock multiplication.
 External `clk` must not exceed 4 MHz (250 ns minimum period); ×8 gives a maximum
 selected PWM clock of 32 MHz (31.25 ns minimum period).
+Timing signoff assumes a 50% reference duty cycle; other waveforms need
+waveform-aware timing and phase-window characterization.
 SPI and supervision always use external `clk`; the PLL cannot stall SPI.
 Reset selects reference-clock bypass. Write CLOCK_CONFIG while stopped:
 `0x01` selects bypass, `0x02` requests ×2, `0x04` requests ×4, and `0x06`
@@ -41,11 +46,22 @@ The monitor exposes the selected raw clock when enabled and is low during
 reset/recovery. It is diagnostic, not a glitch-free clock output.
 
 PLL qualification uses eight-reference-cycle frequency windows with a tolerance
-of one DCO edge, a PFD phase window of ±half a reference period, and 32
-consecutive qualified cycles. Acquisition times out after 4096 reference
-cycles. Two empty frequency windows detect clock loss within 27 reference
-cycles including synchronization; 16 consecutive bad cycles lose lock.
+of one DCO edge and 32 consecutive qualified cycles. Phase qualification samples
+the PFD pair at the reference falling edge: exactly one asserted output is
+unqualified; both asserted is a paired-edge reset overlap, with no tuning
+direction. Its nominal window is ±half a reference period, not an exact analog
+phase-error bound. Extracted checks bound pair-clear latency below the sampling
+half-period. The PFD pair passes through two falling-edge
+reference-clock sampling stages before phase decode; qualification therefore
+uses the preceding cycle's phase sample. Acquisition times out after 4096
+reference cycles. Two empty frequency windows detect clock loss within 27
+reference cycles including synchronization; 16 consecutive bad cycles lose lock.
 These are algorithm constants, not characterized jitter or lock-range limits.
+The self-clearing PFD has asynchronous reset release relative to independent
+clocks. Digital pulse-width proofs do not establish its metastability rate or
+exclude missed phase-detector events; those require transistor-level and silicon
+characterization. The second sampling stage isolates its asynchronous outputs
+from the digital controller, but is not an MTBF guarantee.
 The present open-loop Liberty delay estimates have no common FF/SS tuning
 range. All-corner PLL lock is **not guaranteed**; the host must handle a fault
 and continue in reference-clock bypass.

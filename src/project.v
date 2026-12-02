@@ -100,7 +100,8 @@ module tt_um_justinong_pwm_controller #(
     reg running, pending;
     wire pwm;
     wire command_write = write_strobe && register_select[2];
-    wire clock_write = write_strobe && register_select[3];
+    // Even invalid host traffic must not reopen isolation or redirect recovery.
+    wire clock_write = write_strobe && register_select[3] && !clock_busy;
     wire fault_event = pll_enable && pll_failed;
     wire stop = bypass_asserted || fault_event || clock_write ||
         (command_write && write_data[1]);
@@ -119,15 +120,18 @@ module tt_um_justinong_pwm_controller #(
             pll_fault <= 0;
             drain_cycles <= 0;
         end else begin
-            if (command_write && write_data[3])
+            // Record a failure even if an earlier source change already
+            // started isolation. The old PLL stays enabled until DISABLE.
+            if (bypass_asserted || fault_event)
+                clock_config <= {clock_config[4], 4'b0001};
+            if (fault_event)
+                pll_fault <= 1;
+            else if (command_write && write_data[3])
                 pll_fault <= 0;
             if (bypass_asserted || (fault_event &&
                 clock_state != ISOLATE && clock_state != DISABLE)) begin
-                clock_config <= {clock_config[4], 4'b0001};
                 clock_busy <= 1;
                 clock_state <= ISOLATE;
-                if (fault_event)
-                    pll_fault <= 1;
             end else if (clock_write) begin
                 clock_config <= bypass_sync[1] ?
                     {write_data[4], 4'b0001} : write_data[4:0];
@@ -224,7 +228,8 @@ module tt_um_justinong_pwm_controller #(
             request <= 0;
             running <= 0;
             pending <= 0;
-        end else if (command_write && (write_data[0] || write_data[2])) begin
+        end else if (!clock_busy && command_write &&
+                     (write_data[0] || write_data[2])) begin
             pwm_release <= 1;
             request <= !request;
             pending <= 1;

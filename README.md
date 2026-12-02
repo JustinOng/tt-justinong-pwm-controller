@@ -53,13 +53,19 @@ software must check lock/fault and support reference bypass.
 
 Electrical limits are 3 ns transition, 0.2 pF capacitance, fanout 10, 4 ns I/O delays,
 72.91 fF output loads, 0.25 ns uncertainty, and 5% timing derates. Oscillator
-roots use the full 3 ns transition bound. Exceptions cover first synchronizer
-stages, local PFD/reset initialization, isolated clock-selection control, and
-the intentional ring feedback arc. Gray/tuning crossings are bounded to
-`T/2 − 0.5 ns`; disabled multiplier decode remains bounded to 16 ns.
-Bundled shadows have a `2T` data-plus-setup bound. Core capture requires three
-PWM clock intervals after first-stage request sampling. Extracted checks
-account for source, request-sampler and capture clock insertion.
+roots use the full 3 ns transition bound. Exceptions cover explicitly paired
+first-stage request/acknowledgement crossings, first-stage PFD sampling,
+local asynchronous resets, isolated clock-selection control, and the intentional
+ring feedback arc. Second synchronizer stages and phase decode remain timed.
+Gray/tuning crossings are bounded to `T/2 − 0.5 ns`; disabled multiplier decode
+remains bounded to 16 ns. Bundled shadows have a `2T` data-plus-setup bound.
+Core capture requires three PWM clock intervals after first-stage request
+sampling. Extracted checks account for source, request-sampler and capture
+clock insertion. Signoff rejects missing clocks, unconstrained endpoints,
+missing max/min paths through bounded CDCs and second synchronizer stages,
+and missing clock-relative PWM output timing. Asynchronous isolation bounds
+cannot substitute for ordinary PWM data timing. `timing_coverage.rpt` records
+disabled timing arcs for review.
 Asynchronous output isolation has an 8 ns physical-response bound; ordinary
 PWM output data has clock-relative 4 ns I/O constraints.
 The diagnostic clock monitor uses the same 4 ns budget, with rising and falling
@@ -70,12 +76,13 @@ from CTS to avoid OpenROAD's recursive gater-cloning traversal of its data loop.
 
 Final extracted STA also runs an independent physical proof at every corner:
 Gray launch skew, bundled-data clock-latency reserve, both oscillator
-half-cycles at all 16 taps, reset recovery before the earliest startup edge,
-all 30 directed adjacent-tap switching windows, tuning-update separation,
-source-slew envelopes, and PFD reset-pulse width including assertion skew.
-The PFD uses four preserved `dlyc` reset-delay cells. Proofs use 0–3 ns input
-slews, 5% early/late derates, and at least 0.25 ns margin. Recovery requirements
-use the complete Liberty table envelope, including zero-slew extrapolation,
+half-cycles at all 16 taps, clock pulse/period bounds, startup reset recovery
+and removal, reset pulse/drain timing, all 30 directed adjacent-tap switching
+windows, tuning-update separation, source-slew envelopes, PFD reset-pulse
+width including assertion skew, and the pair-clear latency before phase sampling.
+The PFD uses four preserved `dlyc` reset-delay cells. Path proofs use 0/3 ns
+early/late launch slews, 5% delay derates, and at least 0.25 ns margin.
+Liberty constraint envelopes cover 0–3 ns, including zero-slew extrapolation,
 because the GF180 recovery tables are not monotonic in either slew.
 A missing path or failed proof aborts signoff.
 The proof runs in a separate STA process, without modifying ordinary signoff
@@ -83,15 +90,27 @@ clocks, case analysis, exceptions, or extracted topology.
 
 Pre-silicon timing does not establish optical performance, silicon oscillator
 range, acquisition robustness, jitter or synchronizer metastability MTBF.
+The self-clearing PFD's arbitrary-phase recovery/removal cannot be proven by
+periodic STA: its pulse-width proof is not proof against metastability or missed
+events. Two-stage PFD sampling protects the digital controller; transistor-level
+and silicon characterization remain required for PLL acceptance.
 I/O closure assumes the SDC's ideal-input `inv_4` clock and `inv_1` data
 driving-cell models, not arbitrary pad/board waveforms. Clock-selection and
 bundled-data exceptions require the datasheet's stopped-PWM, `CLOCK_BUSY` and
 pending-transfer protocols.
+The reference waveform assumes 50% duty. Hold external reset/disable for at
+least four reference periods; internal drain proofs do not validate runt
+external reset pulses.
 Gate regression uses the PDK's uniform 1 ns specify model, not extracted SDF.
 Icarus does not implement cell timing checks or some edge-sensitive `ifnone`
 arcs; this simulation demonstrates behavior, not timing signoff.
-Magic DRC, LVS and routing antenna checks run; KLayout DRC/XOR and formal EQY
-do not. Full-chip IR-drop signoff requires actual supply-source locations
+Magic DRC, LVS and routing antenna checks are enabled. The protected template
+defaults leave KLayout DRC and stream-out XOR disabled; the optional invocation
+below enables those additional checks without editing the protected section.
+Extracted signoff also rejects missing or nonzero final routing-antenna metrics:
+LibreLane's antenna-report step alone does not reject violations.
+Formal EQY is not run. Macro DRC does not establish full-chip density closure.
+Full-chip IR-drop signoff requires actual supply-source locations
 (`VSRC_LOC_FILES`), which this macro build does not provide.
 
 Build with LibreLane **3.0.14** (container
@@ -107,9 +126,22 @@ python3 -m librelane --manual-pdk --pdk-root "$PDK_ROOT" \
     --pdk gf180mcuD src/config_merged.json
 ```
 
+For additional GF180 FEOL/BEOL/connectivity/off-grid DRC and Magic/KLayout
+stream-out XOR validation, replace the LibreLane command above with:
+
+```sh
+python3 -m librelane --manual-pdk --pdk-root "$PDK_ROOT" \
+    --pdk gf180mcuD \
+    --override-config 'RUN_KLAYOUT_XOR=true' \
+    --override-config 'RUN_KLAYOUT_DRC=true' \
+    --override-config "KLAYOUT_DRC_RUNSET=\"$PDK_ROOT/gf180mcuD/libs.tech/klayout/tech/drc/gf180mcu.drc\"" \
+    --override-config 'KLAYOUT_DRC_DEFINES={"metal_top":"11K","metal_level":"5LM","mim_option":"B","feol":"true","beol":"true","conn_drc":"true","offgrid":"true","run_mode":"deep"}' \
+    src/config_merged.json
+```
+
 The flow performs two extracted-RC timing ECOs followed by four electrical ECOs,
 rerouting and re-extracting after each. Optimization uses SS/max-RC with a
-0.6 ns hold reserve in timing ECOs and 10% slew headroom throughout.
+0.8 ns hold reserve in timing ECOs and 10% slew headroom throughout.
 Electrical-only ECOs use incremental placement to redistribute neighboring
 cells around widened gates before legalization.
 All nine corners, including FF/min-RC, must independently pass final signoff;
@@ -127,26 +159,40 @@ repair command is not closure.
 
 ### Measured signoff
 
-Fresh RTL-to-GDS run `src/runs/pll-final-four-fresh` closes the default 16+4-bit
-1×1 profile. Worst slack across the three extracted RC corners for each PVT:
+Fresh RTL-to-GDS run `src/runs/fabrication-closed` closes the reviewed default
+16+4-bit 1×1 profile with the additional KLayout checks enabled. Its archived
+configuration predates restoration of the protected defaults; use the optional
+invocation above to enable equivalent checks. Worst slack across the three
+extracted RC corners per PVT:
 
 | PVT | Setup slack (ns) | Hold slack (ns) |
 |---|---:|---:|
-| FF | +1.9381 | +0.1193 |
-| TT | +4.7188 | +0.4158 |
-| SS | +1.6166 | +0.5744 |
+| FF | +2.0319 | +0.0023 |
+| TT | +4.7904 | +0.2288 |
+| SS | +1.7586 | +0.7852 |
 
 All nine corners have zero setup, hold, transition and capacitance violations.
-All 81 independent physical proofs pass; the smallest reported margin is
-1.004055 ns for next-rise tap switching at FF/max-RC, above the 0.25 ns requirement.
-Magic DRC, LVS and routing antenna checks pass. Reports are in
-`106-openroad-stapostpnr/summary.rpt` and its per-corner
-`pll_physical_checks.rpt` files; implementation outputs are under `final/`.
+The smallest hold slack is only 2.3 ps **after** the 0.25 ns uncertainty and
+5% derates; there is little additional hold headroom.
+All 135 independent physical proofs pass. The smallest margin is 0.608169 ns
+for previous-fall tap switching at FF/min-RC, above the unchanged 0.25 ns
+requirement. The guard now uses `dlyc`, not `dlyd`: charging waveform and mux
+settling exposed a 0.228 ns next-rise margin in the former implementation.
+
+Magic and KLayout DRC, stream-out XOR, LVS and routing antenna checks pass.
+Tiny Tapeout precheck passes all 13 checks; its report is
+`runs/fabrication-closed-precheck/reports/results.md`.
+Timing reports are in the run's `106-openroad-stapostpnr/summary.rpt` and
+per-corner `pll_physical_checks.rpt`; implementation outputs are under `final/`.
+Fault-injection checks rejected cuts to second-stage synchronizers and the Gray
+bus, broad asynchronous clock groups, missing PWM output delays, nonzero antenna
+violations and missing antenna evidence.
+
+RTL regression passes 15/15 tests; Liberty-envelope regression passes 9/9.
+Gate regression on this exact final routed netlist passes 6/6, including actual
+synthesized PLL acquisition, PWM/hardware-bypass operation and out-of-range
+fault fallback. Results: `runs/toolchain/fabrication-closed-gates-results.xml`.
+The powered netlist SHA-256 is
+`18ed64cf15188d7f40fe7eb77238f1cc296bf24e59096e5ad2147026add02679`.
 These results retain the clock, I/O, protocol and physical-model limits above;
-changing the profile or frequency requires a new complete signoff.
-RTL regression passes 13/13 tests; Liberty-envelope regression passes 4/4.
-Gate regression on this exact final routed netlist passes 6/6, including
-actual synthesized PLL acquisition, PWM/bypass operation and out-of-range fault
-fallback. Its results are in `runs/toolchain/rigorous-gates-final-results.xml`;
-the netlist SHA-256 is
-`3e40c76823d289da11020996cd845c25048971d061c2ab5064acb6c7c1090fa4`.
+changing RTL, constraints, profile, layout or frequency requires new signoff.

@@ -154,20 +154,21 @@ module pwm_pll (
     end
 `endif
 
-    // Mid-cycle PFD state is the phase-error window: a pulse surviving to the
-    // reference falling edge is > half a reference period. Shorter lead/lag
-    // pulses are inside the fixed +/-Tref/2 phase window. This is a real phase
-    // measurement, not an activity proxy.
-    reg phase_window_good;
-    reg phase_lag, phase_lead;
+    // Mid-cycle PFD state is the phase-error window. Sample the raw pair at
+    // the reference falling edge, then give it a full reference cycle to
+    // settle before decoding. Separate asynchronous votes for lock and
+    // direction could disagree even for a single PFD transition.
+    (* async_reg = "true" *) reg [1:0] phase_sample, phase_sync;
     always @(negedge clk_ref) begin
-        phase_window_good <= !(pfd_up || pfd_down);
-        // The tuning word cannot change between this sample and its consuming
-        // rising edge. Qualify saturation here, off that half-cycle path.
-        phase_lag <= pfd_up && tune_word != 0;
-        phase_lead <= pfd_down && tune_word != 4'd15 &&
-                      !(pfd_up && tune_word != 0);
+        phase_sample <= {pfd_up, pfd_down};
+        phase_sync <= phase_sample;
     end
+    // Only an unmatched edge at the cutoff is a late phase observation.
+    // Both high means the edges already paired and are waiting for the
+    // delayed clear; it is not a meaningful phase direction.
+    wire phase_window_good = phase_sync[1] == phase_sync[0];
+    wire phase_lag = phase_sync == 2'b10 && tune_word != 0;
+    wire phase_lead = phase_sync == 2'b01 && tune_word != 4'd15;
 
     // One counter supplies both the 8-cycle window phase and acquisition limit.
     // Good-run qualification and locked bad-run monitoring share storage.
@@ -224,8 +225,8 @@ module pwm_pll (
     // Fixed qualification/monitor constants:
     // * Frequency: expected 8*2^mult DCO rising edges per 8 reference cycles,
     //   accepted within +/-1 edge (x2 +/-6.25%, x4 +/-3.125%, x8 +/-1.5625%).
-    // * Phase: PFD pulse narrower than half a reference period, sampled at
-    //   clk_ref falling edge; accepted phase error is +/-Tref/2.
+    // * Phase: no unmatched PFD edge at clk_ref falling edge, used one
+    //   reference cycle later. Paired-edge reset overlap is not phase error.
     // * Activity: two consecutive empty 8-cycle windows (at most 27 reference
     //   cycles after loss including synchronizer latency); 16 bad cycles lose lock.
     // * Lock after 32 consecutive frequency+phase-qualified cycles; acquisition

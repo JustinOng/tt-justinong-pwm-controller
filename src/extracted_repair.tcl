@@ -48,7 +48,6 @@ if {$pwm_extracted_spef ne ""} {
     # the 1x1 tile becomes unroutable. Final extracted checkers remain strict.
     if {$::env(STEP_ID) eq "OpenROAD.ResizerTimingPostGRT"} {
         set ::env(GRT_RESIZER_SETUP_SLACK_MARGIN) 0.3
-        set ::env(GRT_RESIZER_HOLD_SLACK_MARGIN) 0.6
         set ::env(GRT_DESIGN_REPAIR_MAX_SLEW_PCT) 10
         set ::env(PL_MAX_DISPLACEMENT_X) 500
         set ::env(PL_MAX_DISPLACEMENT_Y) 200

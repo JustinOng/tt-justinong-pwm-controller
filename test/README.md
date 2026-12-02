@@ -19,10 +19,13 @@ The controller implements one channel. The default 1×1 profile uses
 `ENABLE_TICK_DIV=0`. The optional divider can be exercised in other RTL
 profiles; physical fit and timing closure must be verified for each profile.
 
-The PLL regression covers ×2/×4/×8 acquisition, off-grid tracking, acquisition
-failure, live-oscillator acquisition timeout, post-lock clock loss, cancellation
-of a pending transfer, and forced bypass. The nominal delay model does not
-establish silicon lock range or jitter.
+The PLL regression covers ×2/×4/×8 acquisition, off-grid tracking, guarded
+adjacent-tap updates, settled PFD-pair sampling, acquisition failure,
+live-oscillator acquisition timeout, post-lock clock loss, cancellation of
+a pending transfer, and forced bypass. Invalid host commands during acquisition
+must not release PWM isolation; faults during a clock change must override host
+configuration. The nominal delay model does not establish silicon lock range,
+jitter or metastability MTBF.
 
 For gate-level simulation, harden the project, copy the final
 `tt_um_justinong_pwm_controller` powered netlist (`*.pnl.v`) to `gate_level_netlist.v`, set
@@ -33,8 +36,9 @@ ratio, PWM from the PLL, explicit bypass, and out-of-range fault recovery.
 These are synthetic cell-model delays, not SDF/extracted timing or a silicon
 lock-range guarantee. Icarus also reports unsupported edge-sensitive `ifnone`
 paths; gate simulation is a functional check, not timing-check coverage.
-Nine-corner STA and the independent extracted PLL physical checks remain the
-timing acceptance criteria.
+Nine-corner STA, timing-coverage checks and the independent extracted PLL
+physical checks remain the digital timing acceptance criteria. They do not
+prove arbitrary-phase PFD self-clear recovery/removal or analog PLL behavior.
 
 The Liberty recovery-envelope arithmetic has a separate isolated regression:
 `python -m unittest discover -s test -p test_pll_liberty.py -v` from the repository

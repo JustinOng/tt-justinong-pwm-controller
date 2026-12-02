@@ -8,6 +8,8 @@ proc pwm_reg_pins {pattern pin expected} {
         foreach cell [get_cells -of_objects $drivers] {
             if {$pin eq "R"} {
                 set found [get_pins -quiet [list "[get_full_name $cell]/RN" "[get_full_name $cell]/SETN"]]
+            } elseif {$pin eq "CLK"} {
+                set found [get_pins -quiet [list "[get_full_name $cell]/CLK" "[get_full_name $cell]/CLKN"]]
             } else {
                 set found [get_pins -quiet "[get_full_name $cell]/$pin"]
             }
@@ -60,8 +62,10 @@ proc pwm_apply_clock_exceptions {} {
     # Clock source changes occur under held PWM reset and output isolation.
     set_disable_timing [get_cells pll.dco.ring_inv2] -from I -to ZN
     set_disable_timing [get_cells clock_source_mux] -from S -to Z
-    set_false_path -to [pwm_reg_pins {^req_sync\[0\]$} D 1]
-    set_false_path -to [pwm_reg_pins {^ack_sync\[0\]$} D 1]
+    set_false_path -from [pwm_reg_pins {^request$} CLK 1] \
+        -to [pwm_reg_pins {^req_sync\[0\]$} D 1]
+    set_false_path -from [pwm_reg_pins {^acknowledge$} CLK 1] \
+        -to [pwm_reg_pins {^ack_sync\[0\]$} D 1]
 
     pwm_apply_cdc_bounds
     # Multiplier is latched during the manager's eight-reference-cycle drain.
@@ -97,10 +101,11 @@ proc pwm_apply_clock_exceptions {} {
             -through [get_ports {uo_out[2]}] -to [get_clocks pwm_ref_clk]
     }
 
-    # Cut only asynchronous PFD information. The synchronous tuning-word
-    # saturation inputs to the falling-edge phase registers remain timed.
+    # Only the first PFD sampling stage is asynchronous. The common UP/DOWN
+    # pair crosses a second stage before phase decode; both subsequent stages
+    # and the tuning-word saturation logic retain ordinary setup/hold checks.
     set_false_path -from [pwm_reg_pins {^pll[.]pfd_(up|down)$} CLK 2] \
-        -to [pwm_reg_pins {^pll[.](phase_window_good|phase_lag|phase_lead)$} D 3]
+        -to [pwm_reg_pins {^pll[.]phase_sample\[[01]\]$} D 2]
     # The delayed common reset's RN-low duration and skew are independently
     # checked against extracted RC in pll_physical_checks.tcl at every corner.
     set_false_path -to [pwm_reg_pins {^pll[.]pfd_(up|down)$} RN 2]

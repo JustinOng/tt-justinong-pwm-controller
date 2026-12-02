@@ -55,13 +55,17 @@ async def gate_pll_acquires_and_pwm_bypasses(dut):
         f"PLL PWM edges={pll_pwm_edges}, expected 32 in 128 reference cycles"
     )
 
-    # Explicitly return the selected source to bypass while exercising PWM.
-    await dev.write(3, 1)
+    # Hardware bypass is legal while running. It must isolate PWM and switch
+    # to the reference without requiring a host STOP or discarding shadows.
+    dev.ui |= 8
+    dev.pins()
     await cycles(8)
-    bypass_status = await dev.read(1)
-    assert not bypass_status & (1 << 1)
-    assert bypass_status & (1 << 2)
-    await dev.stop()
+    assert not int(dut.uo_out.value) & 0x1B  # PWM, locked, pending, fault
+    assert await dev.read(1) == 0x84  # FORCE_BYPASS, bypass active, not busy
+    assert await dev.read(3) == 0x11  # stored bypass, monitor enable retained
+    assert await dev.read(4) == 31
+    assert await dev.read(0x10) == 16 << dev.frac
+    await assert_clock_ratio(dut, exponent=0, ref_period_ns=ref_period_ns)
     await dev.start()
     bypass_pwm_edges = await rising_edges_for(
         dut.uo_out, ref_period_ns * 128, mask=1
