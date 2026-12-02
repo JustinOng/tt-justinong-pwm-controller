@@ -295,22 +295,22 @@ module tt_um_justinong_pwm_controller #(
     // Clock nets are excluded from ordinary resizer slew repair. Explicit
     // GF180 drive strength meets the external load; RTL models its buffer.
     (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__buf_8 clock_monitor_driver (
-        .I(monitor_clock), .Z(uio_out[2])
+        .I(monitor_clock), .Z(uo_out[2])
     );
     (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__buf_8 lock_status_driver (
-        .I(lock_status), .Z(uio_out[1])
+        .I(lock_status), .Z(uo_out[1])
     );
 `else
-    assign uio_out[2] = monitor_clock;
-    assign uio_out[1] = lock_status;
+    assign uo_out[2] = monitor_clock;
+    assign uo_out[1] = lock_status;
 `endif
 
-    assign uo_out = {7'b0, (pwm && reset_n && pwm_release && pwm_reset_n)};
-    assign uio_out[7:3] = {3'b0, (pll_fault && reset_n && ref_reset_n),
-                         (pending && reset_n && ref_reset_n)};
+    assign uo_out[0] = pwm && reset_n && pwm_release && pwm_reset_n;
+    assign uo_out[7:3] = {3'b0, (pll_fault && reset_n && ref_reset_n),
+                        (pending && reset_n && ref_reset_n)};
+    assign uio_out[7:1] = 7'b0;
     assign uio_out[0] = miso && reset_n && ref_reset_n;
-    assign uio_oe = {3'b0, 4'b1111, (!ui_in[2] && ref_reset_n)} &
-                   {8{reset_n}};
+    assign uio_oe = {7'b0, (!ui_in[2] && ref_reset_n && reset_n)};
 
     wire _unused = &{uio_in, ui_in[7:4], write_data, 1'b0};
 endmodule

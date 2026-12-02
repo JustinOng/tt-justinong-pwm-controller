@@ -66,22 +66,22 @@ proc pwm_apply_clock_exceptions {} {
     # OpenSTA includes set_output_delay in max_delay: 12 - 4 leaves an
     # 8 ns asynchronous response, still below one 20 ns reference cycle.
     set isolation [pwm_reg_pins {^pwm_release$} CLK 1]
-    set_max_delay 12.000 -ignore_clock_latency -from $isolation -to [get_ports {uo_out[*]}]
-    set_min_delay 0.000 -ignore_clock_latency -from $isolation -to [get_ports {uo_out[*]}]
+    set_max_delay 12.000 -ignore_clock_latency -from $isolation -to [get_ports {uo_out[0]}]
+    set_min_delay 0.000 -ignore_clock_latency -from $isolation -to [get_ports {uo_out[0]}]
     set monitor [pwm_reg_pins {^monitor_active$} CLK 1]
-    set_max_delay 12.000 -ignore_clock_latency -from $monitor -to [get_ports {uio_out[2]}]
-    set_min_delay 0.000 -ignore_clock_latency -from $monitor -to [get_ports {uio_out[2]}]
+    set_max_delay 12.000 -ignore_clock_latency -from $monitor -to [get_ports {uo_out[2]}]
+    set_min_delay 0.000 -ignore_clock_latency -from $monitor -to [get_ports {uo_out[2]}]
     # Include 4 ns input delay + 8 ns physical response + 4 ns output delay.
     set_max_delay 16.000 -ignore_clock_latency -from [get_ports {rst_n ena}] \
-        -to [get_ports {uo_out[*] uio_out[2]}]
+        -to [get_ports {uo_out[*]}]
     set_min_delay 0.000 -ignore_clock_latency -from [get_ports {rst_n ena}] \
-        -to [get_ports {uo_out[*] uio_out[2]}]
+        -to [get_ports {uo_out[*]}]
     if {[llength [get_clocks -quiet pwm_dco_clk]]} {
         # Only impossible monitor-forwarding source/capture combinations.
         set_false_path -through [get_pins clock_source_mux/I0] \
-            -through [get_ports {uio_out[2]}] -to [get_clocks pwm_dco_clk]
+            -through [get_ports {uo_out[2]}] -to [get_clocks pwm_dco_clk]
         set_false_path -through [get_pins clock_source_mux/I1] \
-            -through [get_ports {uio_out[2]}] -to [get_clocks pwm_ref_clk]
+            -through [get_ports {uo_out[2]}] -to [get_clocks pwm_ref_clk]
     }
 
     # Cut only asynchronous PFD information. The synchronous tuning-word

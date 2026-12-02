@@ -43,11 +43,11 @@ set_propagated_clock [all_clocks]
 foreach port [get_ports {ena rst_n ui_in[*] uio_in[*]}] {
     set_input_delay 4.000 -clock [get_clocks ref_clk] -add_delay $port
 }
-foreach port [get_ports {uio_oe[*] uio_out[0] uio_out[1] uio_out[3] uio_out[4] uio_out[5] uio_out[6] uio_out[7]}] {
+foreach port [get_ports {uio_oe[*] uio_out[*] uo_out[1] uo_out[3] uo_out[4] uo_out[5] uo_out[6] uo_out[7]}] {
     set_output_delay 4.000 -clock [get_clocks ref_clk] -add_delay $port
 }
 # PWM data can change on either output transition after a rising PWM edge.
-foreach port [get_ports {uo_out[*]}] {
+foreach port [get_ports {uo_out[0]}] {
     set_output_delay 4.000 -clock [get_clocks pwm_ref_clk] -add_delay $port
     if {![info exists pwm_implementation_mode]} {
         set_output_delay 4.000 -clock [get_clocks pwm_dco_clk] -add_delay $port
@@ -56,8 +56,8 @@ foreach port [get_ports {uo_out[*]}] {
 # The monitor forwards both clock edges. Time each polarity to the matching
 # source edge, not falling-edge clock forwarding as rising-edge data.
 foreach clock [get_clocks -quiet {pwm_ref_clk pwm_dco_clk}] {
-    set_output_delay 4.000 -clock $clock -rise -add_delay [get_ports {uio_out[2]}]
-    set_output_delay 4.000 -clock $clock -clock_fall -fall -add_delay [get_ports {uio_out[2]}]
+    set_output_delay 4.000 -clock $clock -rise -add_delay [get_ports {uo_out[2]}]
+    set_output_delay 4.000 -clock $clock -clock_fall -fall -add_delay [get_ports {uo_out[2]}]
 }
 foreach port [get_ports {uo_out[*] uio_out[*] uio_oe[*]}] {
     set_load -pin_load 0.07291 $port

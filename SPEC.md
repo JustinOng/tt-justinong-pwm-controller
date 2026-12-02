@@ -183,20 +183,18 @@ The SPI controller shall remain operational independently of the PLL.
 | Pin | Signal |
 |---|---|
 | `uo_out[0]` | PWM channel 0 |
-| `uo_out[7:1]` | Unused; always zero |
+| `uo_out[1]` | PLL locked |
+| `uo_out[2]` | PWM clock monitor |
+| `uo_out[3]` | Configuration commit pending |
+| `uo_out[4]` | PLL fault |
+| `uo_out[7:5]` | Unused; always zero |
 
 ## 4.4 Bidirectional pins
 
 | Pin | Direction | Signal |
 |---|---|---|
 | `uio[0]` | Output | SPI MISO |
-| `uio[1]` | Output | PLL locked |
-| `uio[2]` | Output | PWM clock monitor |
-| `uio[3]` | Output | Configuration commit pending |
-| `uio[4]` | Output | PLL fault |
-| `uio[5]` | Input | Reserved |
-| `uio[6]` | Input | Reserved |
-| `uio[7]` | Input | Reserved |
+| `uio[7:1]` | Input | Reserved |
 
 MISO shall be high-impedance while SPI chip select is inactive.
 
@@ -204,7 +202,7 @@ The PWM clock monitor shall be disabled by default.
 
 When enabled and the clock manager is idle, the monitor shall expose the selected `CLK_PWM` directly, without a monitor divider. It shall be driven low when disabled, during reset or during clock transitions; it is diagnostic only and need not be glitch-free when enabled or disabled. Monitoring is permitted only within the characterised output-pin frequency limit.
 
-All eight PWM outputs shall be forced low during reset, when the project is disabled, or during an unsafe clock transition.
+The PWM output shall be forced low during reset, when the project is disabled, or during an unsafe clock transition.
 
 Deasserting `ena` shall assert the same reset as `rst_n=0` throughout the design, including SPI, shadow registers, PLL supervision and both clock domains. No state shall be retained. While disabled, MISO shall be high-impedance and other diagnostic outputs shall be low. Reasserting `ena` shall release reset synchronously in each domain; the host shall reconfigure the device and issue `START`. The host shall keep `SPI_CS_N` high during reset/disable and for at least four reference-clock cycles after release.
 
@@ -1006,7 +1004,7 @@ Read data shall be captured after decoding the command header and returned durin
 | `0x10` | `DUTY_SHADOW_0` | RW | Zero |
 | `0x11–0x17` | Reserved | — | Zero |
 
-Only duty address `0x10` is implemented. Addresses `0x11–0x17` read zero and ignore writes. `FULL_DUTY_SHADOW` bits 7:1 are ignored and read zero, and `uo_out[7:1]` are zero. `CAPABILITIES[13:10]` reports one channel. `DEVICE_ID` remains `0x50574D38`.
+Only duty address `0x10` is implemented. Addresses `0x11–0x17` read zero and ignore writes. `FULL_DUTY_SHADOW` bits 7:1 are ignored and read zero, and `uo_out[7:5]` are zero. `CAPABILITIES[13:10]` reports one channel. `DEVICE_ID` remains `0x50574D38`.
 
 Undefined register addresses shall read as zero.
 

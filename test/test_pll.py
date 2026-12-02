@@ -37,7 +37,7 @@ async def count_rising_edges(signal, count, mask=4):
 
 async def assert_clock_ratio(dut, exponent, ref_period_ns):
     count = [0]
-    watcher = cocotb.start_soon(count_rising_edges(dut.uio_out, count))
+    watcher = cocotb.start_soon(count_rising_edges(dut.uo_out, count))
     # The RTL lock window is +/- half a reference period. Endpoint phase can
     # differ by one full reference period. This longer observation enforces
     # a tighter average-frequency bound than one edge over just 64 cycles.
@@ -59,6 +59,7 @@ async def acquire_and_check(dut, exponent, ref_period_ns):
     status = await wait_for_pll_status(dev, True)
     assert status & (1 << 1)
     assert not status & ((1 << 2) | (1 << 4) | (1 << 6))
+    assert int(dut.uo_out.value) & 0x12 == 0x02  # dedicated lock/fault pins
     await assert_clock_ratio(dut, exponent, ref_period_ns)
     await dev.configure((4, 0, 2 << dev.frac, 0))
     await dev.start()
@@ -113,7 +114,7 @@ async def fail_and_recover(dut, stuck_value, before_lock):
         await wait_for_pll_status(dev, True)
         await dev.configure((1 << dev.width, dev.frac, 0, 1))
         await dev.start()
-        assert int(dut.uo_out.value) == 1
+        assert int(dut.uo_out.value) & 1 == 1
         await dev.write(5, 0)
         await dev.write(2, 4)
         oscillator.value = Force(stuck_value)
@@ -122,7 +123,7 @@ async def fail_and_recover(dut, stuck_value, before_lock):
     assert failed_status & (1 << 2)  # reference source recovered
     assert not failed_status & (1 << 6)
     assert not failed_status & 0x09
-    assert int(dut.uo_out.value) == 0
+    assert int(dut.uo_out.value) & 0x1B == 0x10  # fault; PWM/lock/pending low
     assert await dev.read(0) == 0x50574D38  # SPI survives a failed PWM clock
 
     oscillator.value = Release()
@@ -131,7 +132,7 @@ async def fail_and_recover(dut, stuck_value, before_lock):
     # Prove reference-clock PWM works before retrying the PLL.
     await dev.write(5, 1)
     await dev.start()
-    assert int(dut.uo_out.value) == 1
+    assert int(dut.uo_out.value) & 1 == 1
     await dev.stop()
     await dev.write(2, 8)  # sticky fault is cleared only by CLEAR_ERRORS
     await dev.write(3, PLL_CONFIG[exponent])  # a fresh request reacquires
@@ -157,12 +158,12 @@ async def pll_live_out_of_range_times_out(dut):
     status = await dev.read(1)
     assert status & 0x56 == 0x14  # watchdog fault, recovered bypass, not busy/locked
     assert not status & 0x09
-    assert int(dut.uo_out.value) == 0
+    assert int(dut.uo_out.value) & 0x1B == 0x10
     assert await dev.read(3) == 0x11  # bypass with monitor setting preserved
     assert await dev.read(0) == 0x50574D38
     await dev.write(5, 1)
     await dev.start()
-    assert int(dut.uo_out.value) == 1
+    assert int(dut.uo_out.value) & 1 == 1
     await dev.stop()
 
 
@@ -180,11 +181,11 @@ async def pll_hardware_bypass_while_running(dut):
     dev = await acquire_and_check(dut, 1, ref_period_ns)
     await dev.configure((32, 0, 0, 1))
     await dev.start()
-    assert int(dut.uo_out.value) == 1
+    assert int(dut.uo_out.value) & 1 == 1
     dev.ui |= 8
     dev.pins()
     await cycles(8)
-    assert int(dut.uo_out.value) == 0
+    assert int(dut.uo_out.value) & 0x1B == 0
     assert await dev.read(1) == 0x84
     assert await dev.read(3) == 0x11
     # Hardware bypass must override even an illegal host PLL request.
@@ -193,7 +194,7 @@ async def pll_hardware_bypass_while_running(dut):
     assert await dev.read(1) == 0x84
     await assert_clock_ratio(dut, 0, ref_period_ns)
     await dev.start()
-    assert int(dut.uo_out.value) == 1
+    assert int(dut.uo_out.value) & 1 == 1
     await dev.stop()
     dev.ui &= ~8
     dev.pins()

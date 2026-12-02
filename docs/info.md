@@ -55,13 +55,14 @@ and continue in reference-clock bypass.
 | `clk`, `rst_n`, `ena` | Reference clock, active-low reset, project enable |
 | `ui_in[0:3]` | SPI SCLK, MOSI, CS_N, FORCE_BYPASS |
 | `ui_in[7:4]` | Reserved; tie low |
-| `uo_out[0]`, `uo_out[7:1]` | PWM channel 0; unused upper outputs are zero |
+| `uo_out[0]` | PWM channel 0 |
+| `uo_out[1]` | PLL locked |
+| `uo_out[2]` | Clock monitor |
+| `uo_out[3]` | Configuration transfer pending |
+| `uo_out[4]` | Sticky PLL fault |
+| `uo_out[7:5]` | Unused; always zero |
 | `uio[0]` | MISO; high-impedance when deselected/reset/disabled |
-| `uio[1]` | PLL locked |
-| `uio[2]` | Clock monitor |
-| `uio[3]` | Configuration transfer pending |
-| `uio[4]` | Sticky PLL fault |
-| `uio[7:5]` | Unused inputs |
+| `uio[7:1]` | Unused inputs |
 
 ## How to test
 
@@ -81,7 +82,7 @@ The register map and host validity rules are in SPEC.md, Sections 13–14.
 optional tick division, the integrated PLL and its maximum multiplier exponent.
 Only duty address `0x10` is implemented; `0x11–0x17` read zero and ignore writes.
 Only full-duty mask bit 0 is implemented; upper bits are ignored and read zero.
-Unused upper outputs are zero. Upper unused duty bits are ignored on writes
+Unused outputs `uo_out[7:5]` are zero. Upper unused duty bits are ignored on writes
 and read zero. Host software must enforce all other
 value ranges, reserved bits and command sequencing.
 

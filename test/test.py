@@ -36,7 +36,7 @@ class Device:
             await cycles(8)
             self.ui |= 1
             self.pins()
-            assert int(self.dut.uio_oe.value) & 1
+            assert int(self.dut.uio_oe.value) == 1
             if 8 <= index < 40:
                 answer = (answer << 1) | (int(self.dut.uio_out.value) & 1)
             await cycles(8)
@@ -46,7 +46,8 @@ class Device:
         self.ui |= 4
         self.pins()
         await cycles(8)
-        assert not int(self.dut.uio_oe.value) & 1
+        assert int(self.dut.uio_oe.value) == 0
+        assert int(self.dut.uio_out.value) & 0xFE == 0
         return answer
 
     async def write(self, address, data):
@@ -65,8 +66,7 @@ class Device:
 
     async def stop(self):
         await self.write(2, 2)
-        assert int(self.dut.uo_out.value) == 0
-        assert not int(self.dut.uio_out.value) & 8
+        assert int(self.dut.uo_out.value) & 9 == 0  # PWM and pending
 
     async def configure(self, config, exponent=0):
         period, depth, duty, full = config
@@ -106,14 +106,14 @@ async def capture(dut, samples):
     while True:
         await RisingEdge(dut.clk)
         await Timer(1, unit="ns")
-        samples.append(int(dut.uo_out.value))
+        samples.append(int(dut.uo_out.value) & 1)
 
 
 async def capture_with_pending(dut, samples):
     while True:
         await RisingEdge(dut.clk)
         await Timer(1, unit="ns")
-        samples.append((int(dut.uo_out.value), (int(dut.uio_out.value) >> 3) & 1))
+        samples.append((int(dut.uo_out.value) & 1, (int(dut.uo_out.value) >> 3) & 1))
 
 def expected(config, frac_width, elapsed, exponent=0, phase_offset=0):
     period, depth, duty, full = config
@@ -172,12 +172,12 @@ async def spi_registers_and_reset(dut):
     for _ in range(3):
         await RisingEdge(dut.clk)
         await Timer(1, unit="ns")
-        assert int(dut.uio_out.value) & 4
+        assert int(dut.uo_out.value) & 4
         await FallingEdge(dut.clk)
         await Timer(1, unit="ns")
-        assert not int(dut.uio_out.value) & 4
+        assert not int(dut.uo_out.value) & 4
     await dev.write(3, 1)
-    assert not int(dut.uio_out.value) & 4
+    assert not int(dut.uo_out.value) & 4
     # Abort a selected transaction with reset, then prove no stale write survives.
     dev.ui &= ~4
     dev.pins()
@@ -186,7 +186,7 @@ async def spi_registers_and_reset(dut):
     await Timer(1, unit="ns")
     assert int(dut.uo_out.value) == 0
     assert int(dut.uio_out.value) == 0
-    assert not int(dut.uio_oe.value) & 1
+    assert int(dut.uio_oe.value) == 0
     dev.ui = 4
     dev.pins()
     await cycles(4)
@@ -324,7 +324,7 @@ async def cancellation_bypass_and_disable(dut):
     await dev.write(5, 0)
     await dev.write(2, 4)
     if period * (1 << exponent) > 4096:
-        assert int(dut.uio_out.value) & 8
+        assert int(dut.uo_out.value) & 8
     await dev.stop()
     assert await dev.read(5) == 0
     await dev.start()
@@ -343,7 +343,7 @@ async def cancellation_bypass_and_disable(dut):
     await dev.write(5, 0)
     await dev.write(2, 4)
     if period * (1 << exponent) > 4096:
-        assert int(dut.uio_out.value) & 8
+        assert int(dut.uo_out.value) & 8
     # Disable asynchronously, even with a selected SPI transaction.
     dev.ui &= ~4
     dev.pins()
