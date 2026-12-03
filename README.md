@@ -134,12 +134,12 @@ python3 -m librelane --manual-pdk --pdk-root "$PDK_ROOT" \
     --pdk gf180mcuD \
     --override-config 'RUN_KLAYOUT_XOR=true' \
     --override-config 'RUN_KLAYOUT_DRC=true' \
-    --override-config "KLAYOUT_DRC_RUNSET=\"$PDK_ROOT/gf180mcuD/libs.tech/klayout/tech/drc/gf180mcu.drc\"" \
-    --override-config 'KLAYOUT_DRC_DEFINES={"metal_top":"11K","metal_level":"5LM","mim_option":"B","feol":"true","beol":"true","conn_drc":"true","offgrid":"true","run_mode":"deep"}' \
+    --override-config "KLAYOUT_DRC_RUNSET=$PDK_ROOT/gf180mcuD/libs.tech/klayout/tech/drc/gf180mcu.drc" \
+    --override-config 'KLAYOUT_DRC_DEFINES=metal_top 11K metal_level 5LM mim_option B feol true beol true conn_drc true offgrid true run_mode deep' \
     src/config_merged.json
 ```
 
-The flow performs two extracted-RC timing ECOs followed by four electrical ECOs,
+The flow performs two extracted-RC timing ECOs followed by three electrical ECOs,
 rerouting and re-extracting after each. Optimization uses SS/max-RC with a
 0.8 ns hold reserve in timing ECOs and 10% slew headroom throughout.
 Electrical-only ECOs use incremental placement to redistribute neighboring
@@ -155,9 +155,31 @@ loading does not preserve requested corner order; the repair hook therefore
 verifies that actual link cells use SS models and fails otherwise. A successful
 repair command is not closure.
 
+### Why five post-extraction passes?
 
+The limiting check was **transition time**, not setup. On the archived
+`fabrication-closed` layout, signing off the initial extraction and each
+successive repair prefix gave 58, 19, 2, 3, 7 and 0 worst-corner slew violations.
+Even the initial extraction passed setup and hold on this layout. Stopping
+after pass five passed all nine corners; a sixth reroute was unnecessary.
 
-### Measured signoff
+One timing ECO followed immediately by one electrical ECO also closed that
+layout, but left nine slew violations on a fresh build of the same RTL.
+With the original pass order the fresh layout first closed after four passes
+(`bounded-4-signoff`), but the archived layout still failed at four. Five is
+the shortest prefix that passed on both, not a guarantee for other routes.
+
+On the fresh layout, `src/runs/bounded-5-signoff` continued from the fifth
+extraction through GDS and signoff. Worst setup/hold slack was +0.8715/+0.1460 ns.
+All 135 PLL physical checks passed, as did routing antenna, Magic/KLayout DRC,
+stream-out XOR and LVS. Gate regression passed 6/6 on that powered netlist
+(`runs/five-pass-gates/results.xml`).
+
+A separate RTL-to-GDS run with the five-pass configuration (`src/runs/five-pass-rtl`)
+also passed nine-corner signoff, DRC, XOR and LVS. Worst setup slack was
++1.0056 ns; worst hold slack was only +0.0012 ns. Keep the fast-corner hold check.
+
+### Archived six-pass signoff
 
 Fresh RTL-to-GDS run `src/runs/fabrication-closed` closes the reviewed default
 16+4-bit 1×1 profile with the additional KLayout checks enabled. Its archived

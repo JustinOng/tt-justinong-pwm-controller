@@ -44,19 +44,12 @@ if {$pwm_extracted_spef ne ""} {
     # Previous ECO routing may leave guides for old pin locations. Rebuild
     # them before the native resizer attempts any rebuffering.
     grt::clear_route_guides
-    # Reserve modest rerouting headroom without upsizing clean paths until
-    # the 1x1 tile becomes unroutable. Final extracted checkers remain strict.
+    # Let widened cells move during ECO legalization in the dense 1x1 tile.
+    set ::env(PL_MAX_DISPLACEMENT_X) 500
+    set ::env(PL_MAX_DISPLACEMENT_Y) 200
     if {$::env(STEP_ID) eq "OpenROAD.ResizerTimingPostGRT"} {
-        set ::env(GRT_RESIZER_SETUP_SLACK_MARGIN) 0.3
+        # LibreLane does not export the electrical step's margin to this step.
         set ::env(GRT_DESIGN_REPAIR_MAX_SLEW_PCT) 10
-        set ::env(PL_MAX_DISPLACEMENT_X) 500
-        set ::env(PL_MAX_DISPLACEMENT_Y) 200
-    } else {
-        # Modest reserve prevents small rerouting changes from reopening slew.
-        set ::env(GRT_DESIGN_REPAIR_MAX_SLEW_PCT) 10
-        # Reflow enlarged cells before legalization in the densely packed tile.
-        set ::env(PL_MAX_DISPLACEMENT_X) 500
-        set ::env(PL_MAX_DISPLACEMENT_Y) 200
     }
     if {$::env(STEP_ID) eq "OpenROAD.RepairDesignPostGRT"} {
         proc pwm_finish_extracted_repair {command op} {
