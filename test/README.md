@@ -16,25 +16,57 @@ ignored. Observe `PWM0`, `PLL_LOCKED`, `PLL_FAULT` and `CLK_MON` on
 `uo_out[0]` through `uo_out[3]`, respectively; `uo_out[7:4]` stay low.
 Read `COMMIT_PENDING` from SPI `STATUS[3]` (address `0x01`), not from a pin.
 
-RTL widths and divider hardware can be overridden:
+RTL counter and fractional widths can be overridden:
 
 ```sh
-make -B PWM_WIDTH=4 FRAC_WIDTH=0 ENABLE_TICK_DIV=0
-make -B ENABLE_TICK_DIV=1
+make -B PWM_WIDTH=4 FRAC_WIDTH=0
 ```
 
-The controller implements one channel. The default 1×1 profile uses
-`ENABLE_TICK_DIV=0`. The optional divider can be exercised in other RTL
-profiles; physical fit and timing closure must be verified for each profile.
+The controller implements one channel. The default 1×1 profile uses a
+12-bit counter and three fractional duty bits. No optional tick-divider
+hardware or divider configuration register is implemented.
+
+### Register and sequencing contract
+
+The pin regressions use `CMD` at `0x02`, `CONFIG` at `0x03`, period shadow
+at `0x04`, dither shadow at `0x07`, and duty shadow at `0x10`. `DEVICE_ID`
+at `0x00` remains `0x50574D38`; `STATUS` remains at `0x01`. The removed
+register addresses `0x05`, `0x06` and `0x08` read zero.
+
+CONFIG bit 0 is requested EN, bit 1 enables monitoring, and bits 3:2 select
+bypass/×2/×4/×8. A rising EN edge loads all shadows and starts at counter
+and dither phase zero. Rewriting EN=1 does not restart or apply shadows.
+Clearing EN stops, cancels any pending transfer and retains shadows. CMD
+bit 0 COMMIT applies shadows at the next running rollover without resetting
+dither phase; bit 1 CLEAR_ERRORS clears sticky diagnostics. CMD reads zero,
+and a COMMIT while stopped does not start PWM.
+
+Clock or monitor changes require the controller to be already stopped and
+settled, with EN=0, RUNNING=0, COMMIT_PENDING=0 and CLOCK_BUSY=0. Keep EN=0
+in that write; configure and enable separately. Clearing EN while running
+must preserve clock/monitor fields, followed by at least four reference
+cycles of settling. Unchanged clock/monitor fields are legal while running.
+During startup, CONFIG.EN reads one before STATUS.RUNNING acknowledges the
+start; keep shadows stable until COMMIT_PENDING clears and RUNNING is one.
+
+All ones across the implemented duty width is the full-on sentinel
+(`0x00007FFF` for 12+3), independent of dither depth, even when dithering
+is disabled. Zero remains continuously low; other values are fixed-point
+pulse widths saturated at the active period. There is no separate full-duty
+mask or capability-discovery register.
+
+Forced bypass and PLL faults clear requested EN, restore stored bypass
+and retain monitor enable and all shadows. Recovery leaves PWM stopped;
+a fresh EN rising edge restarts in bypass after CLOCK_BUSY clears.
 
 The RTL PLL regression exercises ×2/×4/×8 at 1 MHz, 4 MHz and an off-grid
 interior reference. It checks the selected monitor's average edge count,
 cumulative phase excursion and bounded high, low and full periods, then checks
 PWM clock consumption. Separate cases cover failed startup, post-lock raw or
 selected-clock loss, a live out-of-range reference, cancellation of a pending
-transfer, and forced bypass. Invalid host commands during acquisition must not
-release PWM isolation; an injected fault during a clock change must override
-host configuration.
+transfer, and forced bypass. Illegal combined/running/busy clock or monitor
+changes must not release PWM isolation or replace valid configuration;
+an injected fault during a clock change must override host configuration.
 
 The standalone tracking tests (`python -m unittest discover -s test -p
 test_pll_tracking.py -v`, from the repository root) exercise a legal slow x8

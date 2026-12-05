@@ -4,8 +4,7 @@
 // SPI and supervision remain on clk even if the PLL clock fails.
 module tt_um_justinong_pwm_controller #(
     parameter PWM_WIDTH = 12,
-    parameter FRAC_WIDTH = 3,
-    parameter ENABLE_TICK_DIV = 0
+    parameter FRAC_WIDTH = 3
 ) (
     input  wire [7:0] ui_in,
     output wire [7:0] uo_out,
@@ -20,9 +19,6 @@ module tt_um_justinong_pwm_controller #(
     localparam DEPTH_WIDTH = FRAC_WIDTH > 0 ? $clog2(FRAC_WIDTH + 1) : 1;
     localparam [PWM_WIDTH-1:0] RESET_PERIOD =
         {PWM_WIDTH{1'b1}} >> (PWM_WIDTH > 8 ? PWM_WIDTH-8 : 0);
-    localparam [31:0] CAPABILITIES =
-        PWM_WIDTH | (FRAC_WIDTH << 6) | (1 << 10) |
-        (3 << 14) | (1 << 17) | (ENABLE_TICK_DIV << 18);
 
     wire reset_n = rst_n && ena;
     (* async_reg = "true" *) reg [1:0] reset_sync;
@@ -38,7 +34,7 @@ module tt_um_justinong_pwm_controller #(
     reg bypass_previous;
     wire bypass_asserted = bypass_sync[1] && !bypass_previous;
     reg clock_busy;
-    reg [4:0] clock_config;
+    reg [3:1] clock_config;
     reg pll_enable, pll_selected, pll_fault;
     reg [2:0] clock_state;
     reg [2:0] drain_cycles;
@@ -55,7 +51,7 @@ module tt_um_justinong_pwm_controller #(
     assign pwm_clk = selected_clock;
     pwm_pll pll (
         .clk_ref(clk), .rst_n(ref_reset_n), .enable(pll_enable),
-        .mult(clock_config[3:1]), .clk_pll(pll_clk),
+        .mult({1'b0, clock_config[3:2]}), .clk_pll(pll_clk),
         .locked(pll_locked), .failed(pll_failed)
     );
     always @(posedge clk or negedge ref_reset_n) begin
@@ -93,17 +89,22 @@ module tt_um_justinong_pwm_controller #(
 
     reg [PWM_WIDTH-1:0] period_shadow;
     reg [DUTY_WIDTH-1:0] duty_shadow;
-    reg full_shadow;
     reg [DEPTH_WIDTH-1:0] depth_shadow;
-    reg [2:0] tick_exp;
-    reg running, pending;
+    reg enabled, running, pending;
     wire pwm;
     wire command_write = write_strobe && register_select[2];
-    // Even invalid host traffic must not reopen isolation or redirect recovery.
-    wire clock_write = write_strobe && register_select[3] && !clock_busy;
+    // Clock fields may change only in a separate, settled stopped write.
+    // Unchanged fields remain legal while running and never restart PWM.
+    wire [3:1] requested_clock = bypass_sync[1] ?
+        {2'b00, write_data[1]} : write_data[3:1];
+    wire clock_changed = requested_clock != clock_config;
+    wire config_write = write_strobe && register_select[3] && !clock_busy &&
+        (!clock_changed || (!enabled && !write_data[0]));
+    wire clock_write = config_write && clock_changed;
+    wire enable_rise = config_write && write_data[0] && !enabled;
+    wire enable_fall = config_write && !write_data[0] && enabled;
     wire fault_event = pll_enable && pll_failed;
-    wire stop = bypass_asserted || fault_event || clock_write ||
-        (command_write && write_data[1]);
+    wire stop = bypass_asserted || fault_event || clock_write || enable_fall;
 
     // Isolation precedes mux changes by a complete reference cycle. Neither
     // source needs to acknowledge switching, including a DCO stuck high.
@@ -111,7 +112,7 @@ module tt_um_justinong_pwm_controller #(
                ACQUIRE = 4, SETTLE = 5, DRAIN = 6;
     always @(posedge clk or negedge ref_reset_n) begin
         if (!ref_reset_n) begin
-            clock_config <= 5'b00001;
+            clock_config <= 0;
             clock_busy <= 0;
             clock_state <= IDLE;
             pll_enable <= 0;
@@ -122,18 +123,17 @@ module tt_um_justinong_pwm_controller #(
             // Record a failure even if an earlier source change already
             // started isolation. The old PLL stays enabled until DISABLE.
             if (bypass_asserted || fault_event)
-                clock_config <= {clock_config[4], 4'b0001};
+                clock_config <= {2'b00, clock_config[1]};
             if (fault_event)
                 pll_fault <= 1;
-            else if (command_write && write_data[3])
+            else if (command_write && write_data[1])
                 pll_fault <= 0;
             if (bypass_asserted || (fault_event &&
                 clock_state != ISOLATE && clock_state != DISABLE)) begin
                 clock_busy <= 1;
                 clock_state <= ISOLATE;
             end else if (clock_write) begin
-                clock_config <= bypass_sync[1] ?
-                    {write_data[4], 4'b0001} : write_data[4:0];
+                clock_config <= requested_clock;
                 clock_busy <= 1;
                 clock_state <= ISOLATE;
             end else case (clock_state)
@@ -155,7 +155,7 @@ module tt_um_justinong_pwm_controller #(
                         drain_cycles <= drain_cycles - 1'b1;
                 end
                 CONFIGURE: begin
-                    if (clock_config[0] || bypass_sync[1]) begin
+                    if (clock_config[3:2] == 0 || bypass_sync[1]) begin
                         clock_busy <= 0;
                         clock_state <= IDLE;
                     end else begin
@@ -222,32 +222,37 @@ module tt_um_justinong_pwm_controller #(
             request <= 0;
             running <= 0;
             pending <= 0;
+            enabled <= 0;
         end else if (stop) begin
             pwm_release <= 0;
             request <= 0;
             running <= 0;
             pending <= 0;
-        end else if (!clock_busy && command_write &&
-                     (write_data[0] || write_data[2])) begin
-            pwm_release <= 1;
-            request <= !request;
-            pending <= 1;
-        end else if (pending && ack_sync[1] == request) begin
-            pending <= 0;
-            running <= 1;
+            enabled <= 0;
+        end else begin
+            if (config_write)
+                enabled <= write_data[0];
+            if (enable_rise || (!clock_busy && command_write &&
+                               write_data[0] && enabled)) begin
+                pwm_release <= 1;
+                request <= !request;
+                pending <= 1;
+            end else if (pending && ack_sync[1] == request) begin
+                pending <= 0;
+                running <= 1;
+            end
         end
     end
 
     pwm_core #(
-        .PWM_WIDTH(PWM_WIDTH), .FRAC_WIDTH(FRAC_WIDTH),
-        .ENABLE_TICK_DIV(ENABLE_TICK_DIV)
+        .PWM_WIDTH(PWM_WIDTH), .FRAC_WIDTH(FRAC_WIDTH)
     ) core (
         .clk(pwm_clk), .rst_n(pwm_reset_n),
         .start(request_event && !core_running),
         .stop(1'b0), .commit(request_event && core_running),
         .period_shadow(period_shadow), .duty_shadow(duty_shadow),
-        .full_shadow(full_shadow), .depth_shadow({{(4-DEPTH_WIDTH){1'b0}}, depth_shadow}),
-        .tick_exp(tick_exp), .running(core_running), .pending(core_pending), .pwm(pwm)
+        .depth_shadow({{(4-DEPTH_WIDTH){1'b0}}, depth_shadow}),
+        .running(core_running), .pending(core_pending), .pwm(pwm)
     );
 
     // The two wide reference banks each share a write strobe. One low-phase
@@ -266,16 +271,10 @@ module tt_um_justinong_pwm_controller #(
 
     always @(posedge clk or negedge ref_reset_n) begin
         if (!ref_reset_n) begin
-            full_shadow <= 0;
             depth_shadow <= 0;
-            tick_exp <= 0;
         end else if (write_strobe) begin
-            if (register_select[5])
-                full_shadow <= write_data[0];
             if (register_select[7])
                 depth_shadow <= write_data[DEPTH_WIDTH-1:0];
-            if (register_select[8])
-                tick_exp <= ENABLE_TICK_DIV != 0 ? write_data[2:0] : 3'b0;
         end
     end
 
@@ -284,12 +283,9 @@ module tt_um_justinong_pwm_controller #(
             ({24'b0, bypass_sync[1], clock_busy, 1'b0, pll_fault, pending,
               !pll_selected, (pll_locked && pll_selected), running} &
              {32{register_select[1]}}) |
-            ({27'b0, clock_config} & {32{register_select[3]}}) |
+            ({28'b0, clock_config, enabled} & {32{register_select[3]}}) |
             ({{(32-PWM_WIDTH){1'b0}}, period_shadow} & {32{register_select[4]}}) |
-            ({31'b0, full_shadow} & {32{register_select[5]}}) |
-            (CAPABILITIES & {32{register_select[6]}}) |
             ({{(32-DEPTH_WIDTH){1'b0}}, depth_shadow} & {32{register_select[7]}}) |
-            ({29'b0, tick_exp} & {32{register_select[8]}}) |
             ({{(32-DUTY_WIDTH){1'b0}}, duty_shadow} & {32{duty_select}});
     end
 
@@ -299,7 +295,7 @@ module tt_um_justinong_pwm_controller #(
         if (!ref_reset_n)
             monitor_active <= 1'b0;
         else
-            monitor_active <= clock_config[4] && !clock_busy && !stop;
+            monitor_active <= clock_config[1] && !clock_busy && !stop;
     end
     wire monitor_clock = pwm_clk && monitor_active && reset_n;
     wire lock_status = pll_locked && pll_selected && reset_n && ref_reset_n;

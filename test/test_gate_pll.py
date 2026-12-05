@@ -21,7 +21,6 @@ async def gate_pll_acquires_and_pwm_bypasses(dut, exponent):
     """Exercise all ratios, endpoints and an interior reference on the gates."""
     ref_period_ns = REFERENCE_NS[exponent - 1]
     dev = await setup(dut, period_ns=ref_period_ns)
-    assert dev.pll, "gate netlist does not advertise PLL capability"
 
     await dev.write(3, PLL_CONFIG[exponent])
     status = await wait_for_pll_status(dev, True)
@@ -31,7 +30,7 @@ async def gate_pll_acquires_and_pwm_bypasses(dut, exponent):
     # Monitor forwarding is enabled after acquisition; verify the measured
     # oscillator ratio, not merely the lock bit or internal implementation.
     await assert_clock_ratio(dut, exponent=exponent, ref_period_ns=ref_period_ns)
-    await dev.configure((32, 0, 16 << dev.frac, 0))
+    await dev.configure((32, 0, 16 << dev.frac))
     await dev.start()
     pll_pwm_edges = await rising_edges_for(
         dut.uo_out, ref_period_ns * 128, mask=PWM0
@@ -47,7 +46,7 @@ async def gate_pll_acquires_and_pwm_bypasses(dut, exponent):
     await cycles(8)
     assert not int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT)
     assert await dev.read(1) == 0x84  # FORCE_BYPASS, bypass active, not busy
-    assert await dev.read(3) == 0x11  # stored bypass, monitor enable retained
+    assert await dev.read(3) == 2  # EN cleared, bypass, monitor retained
     assert await dev.read(4) == 31
     assert await dev.read(0x10) == 16 << dev.frac
     await assert_clock_ratio(dut, exponent=0, ref_period_ns=ref_period_ns)
@@ -68,7 +67,6 @@ async def gate_pll_rejects_out_of_range_reference(dut):
     # raw oscillator; x2 at any legal 1–4 MHz reference must not fault.
     ref_period_ns = 12_000
     dev = await setup(dut, period_ns=ref_period_ns)
-    assert dev.pll, "gate netlist does not advertise PLL capability"
 
     await dev.write(3, PLL_CONFIG[1])
     status = await wait_for_pll_status(dev, False)
@@ -76,9 +74,9 @@ async def gate_pll_rejects_out_of_range_reference(dut):
     assert not status & ((1 << 1) | (1 << 6))
     assert status & (1 << 2), "PLL fault did not recover to reference clock"
     assert int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT) == PLL_FAULT
-    assert await dev.read(3) == 0x11
+    assert await dev.read(3) == 2
 
-    await dev.configure((32, 0, 16 << dev.frac, 0))
+    await dev.configure((32, 0, 16 << dev.frac))
     await dev.start()
     bypass_edges = await rising_edges_for(
         dut.uo_out, ref_period_ns * 128, mask=PWM0

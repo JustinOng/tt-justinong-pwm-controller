@@ -46,7 +46,7 @@ proc pwm_apply_cdc_bounds {} {
     set gray_d [pwm_reg_pins {^pll[.]gray_sync1\[[0-6]\]$} D 7]
     set_max_delay $gray_bound -ignore_clock_latency -from $gray_q -to $gray_d
     set_min_delay 0.000 -ignore_clock_latency -from $gray_q -to $gray_d
-    set shadows [pwm_reg_pins {^(core[.])?(period_shadow|duty_shadow.*|full_shadow|depth_shadow|tick_exp)(\[.*)?$} CLK -1]
+    set shadows [pwm_reg_pins {^(core[.])?(period_shadow|duty_shadow.*|depth_shadow)(\[.*)?$} CLK -1]
     if {[llength $shadows] == 0} {error "No bundled-data shadow registers found"}
     set capture_clock pwm_ref_clk
     if {[llength [get_clocks -quiet pwm_dco_clk]]} {set capture_clock pwm_dco_clk}

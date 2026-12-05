@@ -6,8 +6,7 @@
 */
 module tb #(
     parameter PWM_WIDTH = 12,
-    parameter FRAC_WIDTH = 3,
-    parameter ENABLE_TICK_DIV = 0
+    parameter FRAC_WIDTH = 3
 ) ();
 
   // Dump the signals to a FST file. You can view it with gtkwave or surfer.
@@ -47,8 +46,7 @@ module tb #(
 `ifndef GL_TEST
   #(
       .PWM_WIDTH(PWM_WIDTH),
-      .FRAC_WIDTH(FRAC_WIDTH),
-      .ENABLE_TICK_DIV(ENABLE_TICK_DIV)
+      .FRAC_WIDTH(FRAC_WIDTH)
   )
 `endif
   user_project (

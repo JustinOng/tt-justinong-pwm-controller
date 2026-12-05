@@ -601,7 +601,7 @@ proc pwm_check_oddr {a b enable raw raw_wave ring fixed manager reference lib_pa
     # source insertion variation without consuming a second serial budget.
     pwm_physical_margin gray_launch [expr {$pll_period / 2.0 + 0.500 - ($rise_variation_hi - $rise_variation_lo)}]
     set shadow_late 0.0
-    set shadow [pwm_reg_pins {^(core[.])?(period_shadow|duty_shadow.*|full_shadow|depth_shadow|tick_exp)(\[.*)?$} CLK -1]
+    set shadow [pwm_reg_pins {^(core[.])?(period_shadow|duty_shadow.*|depth_shadow)(\[.*)?$} CLK -1]
     if {![llength $shadow]} {error "Missing bundled-data shadow clocks"}
     foreach pin $shadow {
         set late [lindex [pwm_delay_window $reference $pin rise rise] 1]

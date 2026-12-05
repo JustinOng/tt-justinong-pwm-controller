@@ -67,7 +67,7 @@ if {[info exists ::env(_CURRENT_SPEF_BY_CORNER)] && ![namespace exists ::ord]} {
         }
     }
     set captures [all_registers -data_pins -clock pwm_dco_clk]
-    foreach source [pwm_reg_pins {^(core[.])?(period_shadow|duty_shadow.*|full_shadow|depth_shadow|tick_exp)(\[.*)?$} CLK -1] {
+    foreach source [pwm_reg_pins {^(core[.])?(period_shadow|duty_shadow.*|depth_shadow)(\[.*)?$} CLK -1] {
         foreach mode {min max} {
             if {[llength [find_timing_paths -from $source -to $captures \
                 -path_delay $mode]] == 0} {

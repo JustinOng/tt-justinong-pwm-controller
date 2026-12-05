@@ -7,17 +7,15 @@ FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(CURDIR)/../src
 PROJECT_SOURCES = project.v spi_slave.v pwm_core.v pll.v dco.v
-PWM_WIDTH ?= 12
-FRAC_WIDTH ?= 3
-ENABLE_TICK_DIV ?= 0
+export PWM_WIDTH ?= 12
+export FRAC_WIDTH ?= 3
 
 ifneq ($(GATES),yes)
 
 # RTL simulation:
-SIM_BUILD = sim_build/rtl-w$(PWM_WIDTH)-f$(FRAC_WIDTH)-d$(ENABLE_TICK_DIV)
+SIM_BUILD = sim_build/rtl-w$(PWM_WIDTH)-f$(FRAC_WIDTH)
 VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
 COMPILE_ARGS += -Ptb.PWM_WIDTH=$(PWM_WIDTH) -Ptb.FRAC_WIDTH=$(FRAC_WIDTH)
-COMPILE_ARGS += -Ptb.ENABLE_TICK_DIV=$(ENABLE_TICK_DIV)
 
 else
 

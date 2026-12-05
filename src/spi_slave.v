@@ -41,7 +41,7 @@ module pwm_spi_slave #(
     wire sclk_fall = !sclk_sync && sclk_prev;
     wire snapshot_read = !cs_sync && sclk_fall && read_mode && bit_count == 6'd8;
 
-    // Only mutable bits need a snapshot. Upper read bits (ID/capabilities)
+    // Only mutable bits need a snapshot. Upper read bits (device ID)
     // are address constants; reg_address stays fixed throughout the payload.
     wire [31:0] read_snapshot;
     assign read_snapshot[PAYLOAD_WIDTH-1:0] = data_shift;

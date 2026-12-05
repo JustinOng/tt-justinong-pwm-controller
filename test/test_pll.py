@@ -9,7 +9,7 @@ from test import CLK_MON, PLL_FAULT, PLL_LOCKED, PWM0, cycles, setup
 
 
 REFERENCE_NS = (1000, 371.218, 250)  # 1 MHz, off-grid interior, 4 MHz
-PLL_CONFIG = {1: 0x12, 2: 0x14, 3: 0x16}  # x2/x4/x8, clock monitor enabled
+PLL_CONFIG = {1: 0x06, 2: 0x0A, 3: 0x0E}  # x2/x4/x8, clock monitor enabled
 
 
 async def wait_for_pll_status(dev, want_lock, timeout_reads=32):
@@ -91,16 +91,13 @@ async def assert_clock_ratio(dut, exponent, ref_period_ns):
 
 async def acquire_and_check(dut, exponent, ref_period_ns):
     dev = await setup(dut, period_ns=ref_period_ns)
-    caps = await dev.read(6)
-    assert caps & (1 << 17)
-    assert ((caps >> 14) & 7) >= exponent
     await dev.write(3, PLL_CONFIG[exponent])
     status = await wait_for_pll_status(dev, True)
     assert status & (1 << 1)
     assert not status & ((1 << 2) | (1 << 4) | (1 << 6))
     assert int(dut.uo_out.value) & (PLL_LOCKED | PLL_FAULT) == PLL_LOCKED
     await assert_clock_ratio(dut, exponent, ref_period_ns)
-    await dev.configure((4, 0, 2 << dev.frac, 0))
+    await dev.configure((4, 0, 2 << dev.frac))
     await dev.start()
     count = [0]
     watcher = cocotb.start_soon(count_rising_edges(dut.uo_out, count, mask=PWM0))
@@ -154,14 +151,14 @@ async def pll_acquires_at_half_raw_tick_resonance(dut, exponent):
 async def pll_busy_keeps_pwm_isolated(dut):
     """Hold the manager's lock input off while the legal clock acquires."""
     dev = await setup(dut, period_ns=REFERENCE_NS[1])
-    await dev.write(5, 1)
+    await dev.write(0x10, (1 << (dev.width + dev.frac)) - 1)
     lock = dut.user_project.pll_locked
     lock.value = Force(0)
     try:
         await dev.write(3, PLL_CONFIG[3])
         assert await dev.read(1) & 0x5B == 0x40
-        await dev.write(2, 1)
-        await dev.write(3, 1)
+        await dev.write(3, PLL_CONFIG[3] | 1)
+        await dev.write(3, 0)
         assert await dev.read(3) == PLL_CONFIG[3]
         assert await dev.read(1) & 0x5B == 0x40
         assert not int(dut.uo_out.value) & PWM0
@@ -185,11 +182,12 @@ async def fail_and_recover(dut, stuck_value, before_lock, interrupt_output=False
         await dev.write(3, PLL_CONFIG[exponent])
         if not before_lock:
             await wait_for_pll_status(dev, True)
-            await dev.configure((1 << dev.width, dev.frac, 0, 1))
+            await dev.configure((1 << dev.width, dev.frac,
+                                 (1 << (dev.width + dev.frac)) - 1))
             await dev.start()
             assert int(dut.uo_out.value) & PWM0
-            await dev.write(5, 0)
-            commit = cocotb.start_soon(dev.write(2, 4))
+            await dev.write(0x10, 0)
+            commit = cocotb.start_soon(dev.write(2, 1))
             # Interrupt a pending COMMIT even in the small-width test profile.
             await with_timeout(RisingEdge(project.pending), 660 * ref_period_ns, "ns")
             clock.value = Force(stuck_value)
@@ -200,16 +198,18 @@ async def fail_and_recover(dut, stuck_value, before_lock, interrupt_output=False
         assert not failed_status & 0x49  # not busy, pending or running
         assert int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT) == PLL_FAULT
         assert await dev.read(0) == 0x50574D38  # SPI survives the failed clock
+        assert await dev.read(3) == 2  # EN cleared, bypass, monitor retained
     finally:
         clock.value = Release()
 
-    await dev.write(3, 1)
+    await dev.write(3, 2)
     assert await dev.read(1) & 0x14 == 0x14  # explicit bypass does not clear the fault
-    await dev.write(5, 1)
+    await dev.write(0x10, (1 << (dev.width + dev.frac)) - 1)
     await dev.start()
     assert int(dut.uo_out.value) & PWM0
     await dev.stop()
-    await dev.write(2, 8)  # sticky fault is cleared only by CLEAR_ERRORS
+    await dev.write(2, 2)  # sticky fault is cleared only by CLEAR_ERRORS
+    assert await dev.read(2) == 0
     await dev.write(3, PLL_CONFIG[exponent])
     recovered = await wait_for_pll_status(dev, True)
     assert recovered & (1 << 1) and not recovered & (1 << 4)
@@ -225,13 +225,13 @@ async def pll_live_out_of_range_faults(dut):
     # The raw oscillator runs, but 100 MHz reference x8 cannot be generated.
     # Do not depend on whether the measured-frame or activity watchdog wins.
     dev = await setup(dut, period_ns=10)
-    await dev.write(5, 1)
+    await dev.write(0x10, (1 << (dev.width + dev.frac)) - 1)
     await dev.write(3, PLL_CONFIG[3])
     status = await wait_for_pll_status(dev, False)
     assert status & 0x56 == 0x14
     assert not status & 0x09
     assert int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT) == PLL_FAULT
-    assert await dev.read(3) == 0x11  # bypass with monitor setting preserved
+    assert await dev.read(3) == 2  # EN cleared, monitor setting preserved
     assert await dev.read(0) == 0x50574D38
     await dev.start()
     assert int(dut.uo_out.value) & PWM0
@@ -261,7 +261,7 @@ async def pll_fault_during_clock_change_overrides_host_config(dut):
     await wait_for_pll_status(dev, True)
     project = dut.user_project
     failed = project.pll_failed
-    host_write = cocotb.start_soon(dev.write(3, PLL_CONFIG[1]))
+    host_write = cocotb.start_soon(dev.write(3, PLL_CONFIG[2]))
     await RisingEdge(project.clock_busy)
     failed.value = Force(1)
     try:
@@ -270,24 +270,24 @@ async def pll_fault_during_clock_change_overrides_host_config(dut):
         failed.value = Release()
     await host_write
     assert await wait_for_pll_status(dev, False) == 0x14
-    assert await dev.read(3) == 0x11
+    assert await dev.read(3) == 2
 
 
 @cocotb.test()
 async def pll_hardware_bypass_while_running(dut):
     ref_period_ns = REFERENCE_NS[1]
     dev = await acquire_and_check(dut, 1, ref_period_ns)
-    await dev.configure((32, 0, 0, 1))
+    await dev.configure((32, 0, (1 << (dev.width + dev.frac)) - 1))
     await dev.start()
     assert int(dut.uo_out.value) & PWM0
     dev.force_bypass(True)
     await cycles(8)
     assert not int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT)
     assert await dev.read(1) == 0x84
-    assert await dev.read(3) == 0x11
+    assert await dev.read(3) == 2
     # Hardware bypass must override even an illegal host PLL request.
     await dev.write(3, PLL_CONFIG[1])
-    assert await dev.read(3) == 0x11
+    assert await dev.read(3) == 2
     assert await dev.read(1) == 0x84
     await assert_clock_ratio(dut, 0, ref_period_ns)
     await dev.start()

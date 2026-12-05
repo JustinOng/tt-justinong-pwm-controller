@@ -4,8 +4,7 @@
 // Selected-clock PWM engine. Shadow data stays stable until acknowledgement.
 module pwm_core #(
     parameter PWM_WIDTH = 12,
-    parameter FRAC_WIDTH = 3,
-    parameter ENABLE_TICK_DIV = 0
+    parameter FRAC_WIDTH = 3
 ) (
     input wire clk,
     input wire rst_n,
@@ -14,9 +13,7 @@ module pwm_core #(
     input wire commit,
     input wire [PWM_WIDTH-1:0] period_shadow,
     input wire [PWM_WIDTH+FRAC_WIDTH-1:0] duty_shadow,
-    input wire full_shadow,
     input wire [3:0] depth_shadow,
-    input wire [2:0] tick_exp,
     output reg running,
     output reg pending,
     output wire pwm
@@ -72,14 +69,13 @@ module pwm_core #(
                 always @(posedge clk) begin
                     if (stop || boundary)
                         carry <= 1'b0;
-                    else if (running && tick)
+                    else if (running)
                         carry <= &group_terminal[group_index-1:0];
                 end
             end
         end
     endgenerate
-    wire tick;
-    wire rollover = tick && at_period_top;
+    wire rollover = at_period_top;
     wire boundary = start_pending || rollover;
     wire load_config = pending && boundary;
     wire [PHASE_WIDTH-1:0] fraction_mask_shadow;
@@ -91,44 +87,6 @@ module pwm_core #(
         fraction_mask_shadow : fraction_mask_active;
 
     generate
-        if (ENABLE_TICK_DIV != 0) begin : g_tick_divider
-            reg [6:0] phase;
-            reg tick_due;
-            wire [6:0] next_divider_phase;
-            wire advance_phase = !stop && running && !tick;
-            assign next_divider_phase[0] = ~phase[0];
-            genvar divider_bit;
-            for (divider_bit = 1; divider_bit < 7;
-                 divider_bit = divider_bit + 1) begin : g_divider_carry
-                assign next_divider_phase[divider_bit] =
-                    phase[divider_bit] ^ (&phase[divider_bit-1:0]);
-            end
-            reg terminal_match;
-            always @* begin
-                case (tick_exp)
-                    3'd0: terminal_match = next_divider_phase == 7'd0;
-                    3'd1: terminal_match = next_divider_phase == 7'd1;
-                    3'd2: terminal_match = next_divider_phase == 7'd3;
-                    3'd3: terminal_match = next_divider_phase == 7'd7;
-                    3'd4: terminal_match = next_divider_phase == 7'd15;
-                    3'd5: terminal_match = next_divider_phase == 7'd31;
-                    3'd6: terminal_match = next_divider_phase == 7'd63;
-                    default: terminal_match = next_divider_phase == 7'd127;
-                endcase
-            end
-            assign tick = tick_due;
-            // Predict the next phase's terminal match. tick_exp is programmed
-            // only while stopped; START still gets a full 2^Q-cycle first tick.
-            always @(posedge clk) begin
-                phase <= next_divider_phase & {7{advance_phase}};
-                if (!advance_phase)
-                    tick_due <= tick_exp == 0;
-                else
-                    tick_due <= terminal_match;
-            end
-        end else begin : g_no_tick_divider
-            assign tick = 1'b1;
-        end
         if (FRAC_WIDTH > 0) begin : g_dither
             reg [FRAC_WIDTH-1:0] phase;
             genvar mask_bit;
@@ -156,7 +114,7 @@ module pwm_core #(
     always @(posedge clk) begin
         if (stop || boundary)
             counter <= 0;
-        else if (running && tick)
+        else if (running)
             counter <= next_counter;
         // Only this predictor needs idle qualification. Keeping running out
         // of rollover removes it from the wide active-bank load critical path.
@@ -164,7 +122,7 @@ module pwm_core #(
             at_period_top <= 0;
         else if (boundary)
             at_period_top <= pending ? (period_shadow == 0) : (&period_active);
-        else if (tick)
+        else
             at_period_top <= counter == period_active;
     end
 
@@ -212,7 +170,8 @@ module pwm_core #(
     wire upcoming_nonzero = pending ?
         (duty_shadow[FRAC_WIDTH +: PWM_WIDTH] != 0) :
         !(&duty_active[FRAC_WIDTH +: PWM_WIDTH]);
-    wire upcoming_full = pending ? full_shadow : full_active;
+    wire full_shadow_value = &duty_shadow;
+    wire upcoming_full = pending ? full_shadow_value : full_active;
     wire [PWM_WIDTH-1:0] integer_duty = duty_active[FRAC_WIDTH +: PWM_WIDTH];
     wire threshold_match = counter == integer_duty;
     wire [PWM_WIDTH-1:0] duty_preceding;
@@ -249,7 +208,7 @@ module pwm_core #(
     always @(posedge clk) begin
         if (load_config && !stop) begin
             duty_active[FRAC_WIDTH +: PWM_WIDTH] <= duty_preceding;
-            full_active <= full_shadow;
+            full_active <= full_shadow_value;
         end
     end
 
@@ -260,7 +219,7 @@ module pwm_core #(
         if (boundary && !stop) begin
             extra_active <= upcoming_extra;
             at_threshold <= !upcoming_nonzero;
-        end else if (running && tick && !stop) begin
+        end else if (running && !stop) begin
             at_threshold <= threshold_match;
         end
     end
@@ -272,7 +231,7 @@ module pwm_core #(
             output_active <= 0;
         end else if (boundary) begin
             output_active <= upcoming_full || upcoming_nonzero || upcoming_extra;
-        end else if (running && tick) begin
+        end else if (running) begin
             if (!full_active && (extra_active ? at_threshold : threshold_match))
                 output_active <= 0;
         end

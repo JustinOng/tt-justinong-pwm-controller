@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """External-pin tests; no RTL hierarchy or implementation-timing assumptions."""
 
+import os
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
@@ -72,24 +73,22 @@ class Device:
         return await self.transfer(address, read=True)
 
     async def start(self):
-        await self.write(2, 1)
+        await self.write(3, (await self.read(3)) | 1)
         for _ in range(8):
             status = await self.read(1)
             if status & 1 and not status & STATUS_COMMIT_PENDING:
                 return
-        raise AssertionError("START acknowledgement did not return")
+        raise AssertionError("EN acknowledgement did not return")
 
     async def stop(self):
-        await self.write(2, 2)
+        await self.write(3, (await self.read(3)) & ~1)
         assert not int(self.dut.uo_out.value) & PWM0
         assert not (await self.read(1)) & (1 | STATUS_COMMIT_PENDING)
 
-    async def configure(self, config, exponent=0):
-        period, depth, duty, full = config
+    async def configure(self, config):
+        period, depth, duty = config
         await self.write(4, period - 1)
         await self.write(7, depth)
-        await self.write(5, full)
-        await self.write(8, exponent)
         await self.write(0x10, duty)
 
 async def setup(dut, period_ns=250):
@@ -109,15 +108,8 @@ async def setup(dut, period_ns=250):
     dut.rst_n.value = 1
     await cycles(8)
     device = Device(dut)
-    caps = await device.read(6)
-    device.width = caps & 63
-    device.frac = (caps >> 6) & 15
-    device.divider = bool(caps & (1 << 18))
-    device.pll = bool(caps & (1 << 17))
-    device.max_mult = (caps >> 14) & 7
-    assert caps == (device.width | (device.frac << 6)
-                    | (1 << 10) | (device.max_mult << 14)
-                    | (int(device.pll) << 17) | (int(device.divider) << 18))
+    device.width = int(os.environ.get("PWM_WIDTH", "12"))
+    device.frac = int(os.environ.get("FRAC_WIDTH", "3"))
     return device
 
 
@@ -128,10 +120,9 @@ async def capture(dut, samples):
         samples.append(int(bool(int(dut.uo_out.value) & PWM0)))
 
 
-def expected(config, frac_width, elapsed, exponent=0, phase_offset=0):
-    period, depth, duty, full = config
-    ticks = elapsed >> exponent
-    phase, counter = divmod(ticks, period)
+def expected(config, width, frac_width, elapsed, phase_offset=0):
+    period, depth, duty = config
+    phase, counter = divmod(elapsed, period)
     phase += phase_offset
     threshold = 0
     for bit in range(depth):
@@ -139,15 +130,15 @@ def expected(config, frac_width, elapsed, exponent=0, phase_offset=0):
     integer = duty >> frac_width
     fraction = duty & ((1 << frac_width) - 1)
     extra = bool(depth and (fraction >> (frac_width - depth)) > threshold)
-    return int(bool(full) or counter < integer + extra)
+    return int(duty == (1 << (width + frac_width)) - 1 or counter < integer + extra)
 
 
-def check_stream(samples, config, frac, exponent=0, phase_offset=0):
+def check_stream(samples, config, dev, phase_offset=0):
     for elapsed, actual in enumerate(samples):
-        want = expected(config, frac, elapsed, exponent, phase_offset)
+        want = expected(config, dev.width, dev.frac, elapsed, phase_offset)
         assert actual == want, (
             f"cycle={elapsed} got={actual:#04x} expected={want:#04x} "
-            f"config={config} q={exponent} phase={phase_offset}"
+            f"config={config} phase={phase_offset}"
         )
 
 
@@ -163,10 +154,10 @@ async def spi_registers_and_reset(dut):
     assert await dev.read(1) == 4
     dut.ui_in.value = 0
     dev.drive_spi(SPI_CS_N)
-    assert await dev.read(3) == 1
+    assert await dev.read(3) == 0
     reset_period = min(255, (1 << dev.width) - 1)
     assert await dev.read(4) == reset_period
-    for address in (2, 5, 7, 8, 9, 15, 0x18, 0x7F):
+    for address in (2, 5, 6, 7, 8, 9, 15, 0x18, 0x7F):
         assert await dev.read(address) == 0
     for address in range(0x10, 0x18):
         assert await dev.read(address) == 0
@@ -182,11 +173,18 @@ async def spi_registers_and_reset(dut):
     for address in range(0x11, 0x18):
         await dev.write(address, 0xFFFFFFFF)
         assert await dev.read(address) == 0
-    await dev.write(5, 0xFF)
-    assert await dev.read(5) == 1
-    await dev.write(5, 0xFE)
-    assert await dev.read(5) == 0
-    await dev.write(3, 0x11)
+    for address in (5, 6, 8):
+        await dev.write(address, 0xFFFFFFFF)
+        assert await dev.read(address) == 0
+    await dev.write(2, 0xFFFFFFFF)
+    assert await dev.read(2) == 0
+    assert await dev.read(1) == 4  # stopped COMMIT never starts PWM
+    # Clock changes and EN rising must be separate writes, even from reset.
+    await dev.write(3, 3)
+    assert await dev.read(3) == 0
+    assert await dev.read(1) == 4
+    await dev.write(3, 2)
+    assert await dev.read(3) == 2
     assert not (await dev.read(1)) & 0x40
     for _ in range(3):
         await RisingEdge(dut.clk)
@@ -195,7 +193,7 @@ async def spi_registers_and_reset(dut):
         await FallingEdge(dut.clk)
         await Timer(REF_PERIOD_NS / 4, unit="ns")
         assert not int(dut.uo_out.value) & CLK_MON
-    await dev.write(3, 1)
+    await dev.write(3, 0)
     assert not int(dut.uo_out.value) & CLK_MON
     # Abort a selected transaction with reset, then prove no stale write survives.
     dev.drive_spi(dev.spi & ~SPI_CS_N)
@@ -220,22 +218,19 @@ async def pwm_dither_and_tick_lengths(dut):
     f = dev.frac
     period = min(8, 1 << dev.width)
     duty_values = [(1 << f) | fraction for fraction in range(1 << f)]
-    cases = [(depth, 0) for depth in range(f + 1)]
-    if dev.divider:
-        cases += [(f, exponent) for exponent in range(1, 8)]
     for duty in duty_values:
-        for depth, exponent in cases:
-            config = (period, depth, duty, 0)
-            await dev.configure(config, exponent)
+        for depth in range(f + 1):
+            config = (period, depth, duty)
+            await dev.configure(config)
             samples = []
             worker = cocotb.start_soon(capture(dut, samples))
             await dev.start()
-            count = period * (1 << depth) * (1 << exponent)
+            count = period * (1 << depth)
             await cycles(count + 8)
             worker.cancel()
             # An integer tick marks phase zero on the PWM output.
             first = next(i for i, value in enumerate(samples) if value & 1)
-            check_stream(samples[first:first + count], config, f, exponent)
+            check_stream(samples[first:first + count], config, dev)
             assert len(samples[first:first + count]) == count
             assert await dev.read(1) == 5
             await dev.stop()
@@ -243,7 +238,7 @@ async def pwm_dither_and_tick_lengths(dut):
     # preserve every empty period in the complete dither sequence.
     if f:
         for fraction in sorted({1, 1 << (f - 1), (1 << f) - 1}):
-            config = (period, f, fraction, 0)
+            config = (period, f, fraction)
             await dev.configure(config)
             samples = []
             worker = cocotb.start_soon(capture(dut, samples))
@@ -252,11 +247,11 @@ async def pwm_dither_and_tick_lengths(dut):
             await cycles(count + 8)
             worker.cancel()
             first = next(i for i, value in enumerate(samples) if value & 1)
-            check_stream(samples[first:first + count], config, f)
+            check_stream(samples[first:first + count], config, dev)
             assert len(samples[first:first + count]) == count
             await dev.stop()
     # A one-tick period exercises saturation at every boundary.
-    config = (1, f, 1 << f, 0)
+    config = (1, f, 1 << f)
     await dev.configure(config)
     samples = []
     worker = cocotb.start_soon(capture(dut, samples))
@@ -264,11 +259,11 @@ async def pwm_dither_and_tick_lengths(dut):
     await cycles((1 << f) + 8)
     worker.cancel()
     first = next(i for i, value in enumerate(samples) if value & 1)
-    check_stream(samples[first:], config, f)
+    check_stream(samples[first:], config, dev)
     await dev.stop()
     # Exercise the terminal rollover itself, not merely duties above a small P.
     if dev.width <= 16:
-        config = (1 << dev.width, f, 1 << f, 0)
+        config = (1 << dev.width, f, 1 << f)
         await dev.configure(config)
         samples = []
         worker = cocotb.start_soon(capture(dut, samples))
@@ -276,7 +271,31 @@ async def pwm_dither_and_tick_lengths(dut):
         await cycles(2 * config[0] + 8)
         worker.cancel()
         first = next(i for i, value in enumerate(samples) if value & 1)
-        check_stream(samples[first:], config, f)
+        check_stream(samples[first:], config, dev)
+        await dev.stop()
+    # All implemented duty bits set is full-on even at the largest period,
+    # with dithering disabled or at any supported depth. Zero clears it again.
+    for depth in range(f + 1):
+        await dev.configure((1 << dev.width, depth,
+                             (1 << (dev.width + f)) - 1))
+        await dev.start()
+        samples = []
+        worker = cocotb.start_soon(capture(dut, samples))
+        await cycles(2 * (1 << dev.width) + 8)
+        worker.cancel()
+        assert samples and all(samples)
+        await dev.write(0x10, 0)
+        await dev.write(2, 1)
+        await cycles((1 << dev.width) + 16)
+        assert not int(dut.uo_out.value) & PWM0
+        await dev.write(0x10, (1 << (dev.width + f)) - 1)
+        await dev.write(2, 1)
+        await cycles((1 << dev.width) + 16)
+        samples = []
+        worker = cocotb.start_soon(capture(dut, samples))
+        await cycles((1 << dev.width) + 8)
+        worker.cancel()
+        assert samples and all(samples)
         await dev.stop()
 
 
@@ -287,9 +306,13 @@ async def atomic_commit_and_phase_continuity(dut):
     period = min(256, 1 << dev.width)
     # The two-tick profile needs each old period to have a distinct rising edge.
     fraction = (1 << max(0, f - 2)) if f and period > 2 else 0
-    old = (period, f, (1 << f) | fraction, 0)
+    old = (period, f, (1 << f) | fraction)
     new = (max(1, period - 1), max(0, f - 1),
-           (1 << f) | ((1 << f) - 1), 0)
+           (1 << f) | ((1 << f) - 1))
+    if dev.width == 1 and f == 0:
+        # The one-bit profile has only zero and the full-on sentinel, so its
+        # falling edge supplies the boundary marker instead of pulse spacing.
+        new = (1, 0, 0)
     await dev.configure(old)
     samples = []
     worker = cocotb.start_soon(capture(dut, samples))
@@ -298,8 +321,21 @@ async def atomic_commit_and_phase_continuity(dut):
     # Writes change only shadow state until the boundary commit.
     await dev.write(4, new[0] - 1)
     await dev.write(7, new[1])
-    await dev.write(5, new[3])
     await dev.write(0x10, new[2])
+    # Rewriting EN=1 must preserve the active bank, counter and dither phase.
+    await dev.write(3, 1)
+    await dev.write(3, 0xFFFFFFF1)  # reserved high bits ignored
+    assert await dev.read(3) == 1
+    # Changing clock/monitor fields while running is rejected, including a
+    # combined stop-and-reconfigure write; STOP must be a separate write.
+    await dev.write(3, 2)
+    assert await dev.read(3) == 1
+    assert await dev.read(1) == 5
+    await dev.write(2, 0xFFFFFFFC)  # removed START/STOP command bits ignored
+    assert await dev.read(2) == 0
+    assert await dev.read(1) == 5
+    await dev.write(2, 2)  # CLEAR_ERRORS alone must not stop/reload PWM
+    assert await dev.read(1) == 5
     first = samples.index(1)
     # At the wider setting, schedule COMMIT early in an old PWM period so
     # there is time for a STATUS header before the next application boundary.
@@ -307,7 +343,7 @@ async def atomic_commit_and_phase_continuity(dut):
         delay = (first + period // 8 - len(samples) - SPI_FRAME_CYCLES) % period
         if delay:
             await cycles(delay)
-    await dev.write(2, 4)
+    await dev.write(2, 1)
     cs_release = len(samples) - SPI_HALF_CYCLES
     boundary = None
     if period == 256:
@@ -323,7 +359,10 @@ async def atomic_commit_and_phase_continuity(dut):
              if sample and (i == 0 or not samples[i - 1])]
     # STATUS snapshots acknowledge the request, not the exact application
     # cycle. Identify that boundary from the changed output waveform.
-    if new[0] == 1:
+    if dev.width == 1 and f == 0:
+        applied = next(i for i in range(cs_release, len(samples))
+                       if not samples[i] and samples[i - 1])
+    elif new[0] == 1:
         # A one-tick period saturates the marker continuously high. Its last
         # rising edge, not an impossible pair of one-cycle-spaced edges,
         # identifies application of the new configuration.
@@ -336,8 +375,8 @@ async def atomic_commit_and_phase_continuity(dut):
         assert applied == boundary
     old_cycles = applied - first
     assert old_cycles > 0 and old_cycles % period == 0
-    check_stream(samples[first:applied], old, f)
-    check_stream(samples[applied:], new, f, phase_offset=old_cycles // period)
+    check_stream(samples[first:applied], old, dev)
+    check_stream(samples[applied:], new, dev, phase_offset=old_cycles // period)
     await dev.stop()
 
 
@@ -345,32 +384,33 @@ async def atomic_commit_and_phase_continuity(dut):
 async def cancellation_bypass_and_disable(dut):
     dev = await setup(dut)
     period = min(65536, 1 << dev.width)
-    exponent = 7 if dev.divider else 0
-    config = (period, dev.frac, 0, 1)
-    await dev.configure(config, exponent)
+    full = (1 << (dev.width + dev.frac)) - 1
+    config = (period, dev.frac, full)
+    await dev.configure(config)
     await dev.start()
     assert int(dut.uo_out.value) == PWM0
-    await dev.write(5, 0)
-    await dev.write(2, 4)
-    if period * (1 << exponent) > 4096:
+    await dev.write(0x10, 0)
+    await dev.write(2, 1)
+    if period > 4096:
         assert await dev.read(1) & STATUS_COMMIT_PENDING
     await dev.stop()
-    assert await dev.read(5) == 0
+    assert await dev.read(0x10) == 0
     await dev.start()
     assert int(dut.uo_out.value) == 0
-    await dev.write(5, 1)
-    await dev.write(2, 4)
+    await dev.write(0x10, full)
+    await dev.write(2, 1)
     dev.force_bypass(True)
     await cycles(8)
     assert int(dut.uo_out.value) == 0
     assert await dev.read(1) == 0x84
-    assert await dev.read(5) == 1
+    assert await dev.read(0x10) == full
+    assert await dev.read(3) == 0
     await dev.start()
     assert int(dut.uo_out.value) == PWM0
     assert await dev.read(1) == 0x85
-    await dev.write(5, 0)
-    await dev.write(2, 4)
-    if period * (1 << exponent) > 4096:
+    await dev.write(0x10, 0)
+    await dev.write(2, 1)
+    if period > 4096:
         assert await dev.read(1) & STATUS_COMMIT_PENDING
     # Disable asynchronously, even with a selected SPI transaction.
     dev.drive_spi(dev.spi & ~SPI_CS_N)
@@ -388,7 +428,7 @@ async def cancellation_bypass_and_disable(dut):
     await cycles(8)
     assert await dev.read(1) == 4
     assert await dev.read(4) == min(255, (1 << dev.width) - 1)
-    assert await dev.read(5) == 0
+    assert await dev.read(3) == 0
     assert await dev.read(0x10) == 0
     await dev.start()
     assert int(dut.uo_out.value) == 0
