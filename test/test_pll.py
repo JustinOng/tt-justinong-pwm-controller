@@ -5,7 +5,7 @@ from cocotb.handle import Force, Release
 from cocotb.triggers import FallingEdge, RisingEdge, ValueChange, Timer, with_timeout
 from cocotb.utils import get_sim_time
 
-from test import setup, cycles
+from test import CLK_MON, PLL_FAULT, PLL_LOCKED, PWM0, cycles, setup
 
 
 REFERENCE_NS = (1000, 371.218, 250)  # 1 MHz, off-grid interior, 4 MHz
@@ -26,7 +26,7 @@ async def wait_for_pll_status(dev, want_lock, timeout_reads=32):
     raise AssertionError("PLL did not reach the requested status")
 
 
-async def count_rising_edges(signal, count, mask=4):
+async def count_rising_edges(signal, count, mask):
     previous = int(signal.value) & mask
     while True:
         await ValueChange(signal)
@@ -41,11 +41,11 @@ async def assert_clock_ratio(dut, exponent, ref_period_ns):
     rises, highs, lows, periods = [0], [], [], []
 
     async def observe():
-        previous = bool(int(dut.uo_out.value) & 4)
+        previous = bool(int(dut.uo_out.value) & CLK_MON)
         last_edge = last_rise = None
         while True:
             await ValueChange(dut.uo_out)
-            level = bool(int(dut.uo_out.value) & 4)
+            level = bool(int(dut.uo_out.value) & CLK_MON)
             if level == previous:
                 continue
             now = get_sim_time(unit="ps")
@@ -71,7 +71,9 @@ async def assert_clock_ratio(dut, exponent, ref_period_ns):
             await FallingEdge(dut.clk)
             await Timer(1, unit="ps")
             if exponent:
-                assert int(dut.uo_out.value) & 0x12 == 0x02, "lock/fault changed during measurement"
+                assert int(dut.uo_out.value) & (PLL_LOCKED | PLL_FAULT) == PLL_LOCKED, (
+                    "lock/fault changed during measurement"
+                )
             debt = rises[0] - start_count - elapsed * ratio
             low_debt, high_debt = min(low_debt, debt), max(high_debt, debt)
     finally:
@@ -96,12 +98,12 @@ async def acquire_and_check(dut, exponent, ref_period_ns):
     status = await wait_for_pll_status(dev, True)
     assert status & (1 << 1)
     assert not status & ((1 << 2) | (1 << 4) | (1 << 6))
-    assert int(dut.uo_out.value) & 0x12 == 0x02  # dedicated lock/fault pins
+    assert int(dut.uo_out.value) & (PLL_LOCKED | PLL_FAULT) == PLL_LOCKED
     await assert_clock_ratio(dut, exponent, ref_period_ns)
     await dev.configure((4, 0, 2 << dev.frac, 0))
     await dev.start()
     count = [0]
-    watcher = cocotb.start_soon(count_rising_edges(dut.uo_out, count, mask=1))
+    watcher = cocotb.start_soon(count_rising_edges(dut.uo_out, count, mask=PWM0))
     await Timer(ref_period_ns * 128, unit="ns")
     watcher.cancel()
     assert abs(count[0] - ((1 << exponent) * 32)) <= 1
@@ -162,12 +164,12 @@ async def pll_busy_keeps_pwm_isolated(dut):
         await dev.write(3, 1)
         assert await dev.read(3) == PLL_CONFIG[3]
         assert await dev.read(1) & 0x5B == 0x40
-        assert int(dut.uo_out.value) & 9 == 0
+        assert not int(dut.uo_out.value) & PWM0
     finally:
         lock.value = Release()
     await wait_for_pll_status(dev, True)
     await dev.start()
-    assert int(dut.uo_out.value) & 1
+    assert int(dut.uo_out.value) & PWM0
     await dev.stop()
 
 
@@ -185,7 +187,7 @@ async def fail_and_recover(dut, stuck_value, before_lock, interrupt_output=False
             await wait_for_pll_status(dev, True)
             await dev.configure((1 << dev.width, dev.frac, 0, 1))
             await dev.start()
-            assert int(dut.uo_out.value) & 1 == 1
+            assert int(dut.uo_out.value) & PWM0
             await dev.write(5, 0)
             commit = cocotb.start_soon(dev.write(2, 4))
             # Interrupt a pending COMMIT even in the small-width test profile.
@@ -196,7 +198,7 @@ async def fail_and_recover(dut, stuck_value, before_lock, interrupt_output=False
         assert failed_status & (1 << 4)
         assert failed_status & (1 << 2)
         assert not failed_status & 0x49  # not busy, pending or running
-        assert int(dut.uo_out.value) & 0x1B == 0x10
+        assert int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT) == PLL_FAULT
         assert await dev.read(0) == 0x50574D38  # SPI survives the failed clock
     finally:
         clock.value = Release()
@@ -205,7 +207,7 @@ async def fail_and_recover(dut, stuck_value, before_lock, interrupt_output=False
     assert await dev.read(1) & 0x14 == 0x14  # explicit bypass does not clear the fault
     await dev.write(5, 1)
     await dev.start()
-    assert int(dut.uo_out.value) & 1 == 1
+    assert int(dut.uo_out.value) & PWM0
     await dev.stop()
     await dev.write(2, 8)  # sticky fault is cleared only by CLEAR_ERRORS
     await dev.write(3, PLL_CONFIG[exponent])
@@ -228,11 +230,11 @@ async def pll_live_out_of_range_faults(dut):
     status = await wait_for_pll_status(dev, False)
     assert status & 0x56 == 0x14
     assert not status & 0x09
-    assert int(dut.uo_out.value) & 0x1B == 0x10
+    assert int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT) == PLL_FAULT
     assert await dev.read(3) == 0x11  # bypass with monitor setting preserved
     assert await dev.read(0) == 0x50574D38
     await dev.start()
-    assert int(dut.uo_out.value) & 1 == 1
+    assert int(dut.uo_out.value) & PWM0
     await dev.stop()
 
 
@@ -277,11 +279,10 @@ async def pll_hardware_bypass_while_running(dut):
     dev = await acquire_and_check(dut, 1, ref_period_ns)
     await dev.configure((32, 0, 0, 1))
     await dev.start()
-    assert int(dut.uo_out.value) & 1 == 1
-    dev.ui |= 8
-    dev.pins()
+    assert int(dut.uo_out.value) & PWM0
+    dev.force_bypass(True)
     await cycles(8)
-    assert int(dut.uo_out.value) & 0x1B == 0
+    assert not int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT)
     assert await dev.read(1) == 0x84
     assert await dev.read(3) == 0x11
     # Hardware bypass must override even an illegal host PLL request.
@@ -290,10 +291,9 @@ async def pll_hardware_bypass_while_running(dut):
     assert await dev.read(1) == 0x84
     await assert_clock_ratio(dut, 0, ref_period_ns)
     await dev.start()
-    assert int(dut.uo_out.value) & 1 == 1
+    assert int(dut.uo_out.value) & PWM0
     await dev.stop()
-    dev.ui &= ~8
-    dev.pins()
+    dev.force_bypass(False)
     await cycles(8)
     assert await dev.read(1) == 4
     await dev.write(3, PLL_CONFIG[1])

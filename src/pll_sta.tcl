@@ -89,9 +89,10 @@ proc pwm_apply_clock_exceptions {} {
     set_max_delay 12.000 -ignore_clock_latency -from $isolation -to [get_ports {uo_out[0]}]
     set_min_delay 0.000 -ignore_clock_latency -from $isolation -to [get_ports {uo_out[0]}]
     set monitor [pwm_reg_pins {^monitor_active$} CLK 1]
-    set_max_delay 12.000 -ignore_clock_latency -from $monitor -to [get_ports {uo_out[2]}]
-    set_min_delay 0.000 -ignore_clock_latency -from $monitor -to [get_ports {uo_out[2]}]
-    # Include 4 ns input delay + 8 ns physical response + 4 ns output delay.
+    set_max_delay 12.000 -ignore_clock_latency -from $monitor -to [get_ports {uo_out[3]}]
+    set_min_delay 0.000 -ignore_clock_latency -from $monitor -to [get_ports {uo_out[3]}]
+    # Dedicated outputs: 4 ns input + 8 ns physical response + 4 ns output.
+    # SPI data and OE keep the clock-relative I/O budget in clocks.sdc.
     set_max_delay 16.000 -ignore_clock_latency -from [get_ports {rst_n ena}] \
         -to [get_ports {uo_out[*]}]
     set_min_delay 0.000 -ignore_clock_latency -from [get_ports {rst_n ena}] \
@@ -99,9 +100,9 @@ proc pwm_apply_clock_exceptions {} {
     if {[llength [get_clocks -quiet pwm_dco_clk]]} {
         # Only impossible monitor-forwarding source/capture combinations.
         set_false_path -through [get_pins clock_source_mux/I0] \
-            -through [get_ports {uo_out[2]}] -to [get_clocks pwm_dco_clk]
+            -through [get_ports {uo_out[3]}] -to [get_clocks pwm_dco_clk]
         set_false_path -through [get_pins clock_source_mux/I1] \
-            -through [get_ports {uo_out[2]}] -to [get_clocks pwm_ref_clk]
+            -through [get_ports {uo_out[3]}] -to [get_clocks pwm_ref_clk]
     }
 
     # Only the first phase and reference sampling stages cross clock domains.

@@ -11,6 +11,14 @@ bypass. Hardware bypass and PLL faults stop PWM, cancel transfers, and recover
 without waiting for an oscillator edge. `CAPABILITIES` reports one channel,
 PLL hardware, maximum multiplier exponent, and tick divider.
 
+Wire `uio[0]` through `uio[3]` to **CS_N, MOSI, MISO, SCLK**, respectively.
+Only MISO is driven by the project, when selected, enabled and out of reset.
+The active-high `PLL_FORCE_BYPASS` override is on `ui_in[0]`; `ui_in[7:1]`
+are ignored. `uo_out[0]` through `uo_out[3]` carry `PWM0`, `PLL_LOCKED`,
+`PLL_FAULT` and `CLK_MON`, respectively; `uo_out[7:4]` are low. Poll SPI
+`STATUS[3]` for `COMMIT_PENDING`; it no longer has an output pin. The SPI
+register map is unchanged.
+
 See [the datasheet](docs/info.md) for pin assignments, SPI timing and startup.
 Run the pin-level cocotb regression with:
 
@@ -32,6 +40,56 @@ For the compact profile, 4 MHz ×4 and 4,000 ticks give a 4 kHz PWM carrier;
 at that same reference, ×8 cannot produce 4 kHz without a wider counter or a tick divider.
 
 ## Physical implementation
+
+### Revised Pmod pinout: extracted timing
+
+The remapped GDS (SHA-256
+`cb8ee13c9a54d6351f1d227156bee50db87099064b66081f1fa8b0cf50d59c01`)
+passed all 15 extracted Liberty/RC corners. Worst setup was **+0.1276 ns**
+and worst hold **+0.0744 ns**, both at fast silicon, −40 °C, 3.6 V, max RC.
+Setup/hold TNS was zero. Slew, capacitance, fanout, minimum pulse width
+and minimum period had no violations. All 345 PLL physical checks passed;
+the smallest reserve was 0.270263 ns (clock period, fast-cold/min-RC)
+against a 0.250 ns requirement. Routing antenna, Magic and KLayout DRC,
+stream-out XOR and LVS passed on this layout.
+
+The stock route missed setup by 0.0777 ns. To produce the signed-off route,
+resume from `OpenROAD.RCX-5` with `fast_repair.sdc` at `max_ff_n40C_3v60`,
+running `OpenROAD.ResizerTimingPostGRT-1` through `OpenROAD.RCX-1` with
+setup/hold repair margins of 0.17/0.075 ns. Then run
+`OpenROAD.RepairDesignPostGRT-5` through `OpenROAD.RCX-6` with the stock
+PnR SDC and 3% slew and capacitance repair margins. Sign off from
+`OpenROAD.STAPostPNR` with `pll_corners.json` layered last. No signoff limits
+were relaxed. The source snapshot, logs and artifacts are in
+`runs/pmod-pinout.x9cP8Y/`; use `eco/final/`, **not** `route/final/`.
+
+The packaged GDS, LEF and powered netlist were byte-compared to `eco/final/`.
+All 13 Tiny Tapeout shuttle prechecks passed. See
+`runs/pmod-pinout.x9cP8Y/release/checker/precheck/reports/results.md`.
+All eight pin-level scenarios passed on the packaged powered netlist,
+including ×2/×4/×8 operation, hardware bypass and out-of-range recovery
+(`release/test/results.xml`). This is a functional gate simulation, not SDF timing.
+
+On this route the oscillator started in all 135 transistor-level grid cases.
+The 34 static full-tree cases gave 75.194–284.645 MHz and 2.068–7.630 ns
+raw-clock startup; six additional cases exercised switched loads. At 4 MHz,
+all 1,215 closed-loop RTL replays of the measured grid passed 2,048 tracked
+reference cycles each. Acquisition took 47–80 references. Raw oscillator
+measurements and replay results are in `char-ring/results.txt` under the run.
+
+Across 35 stationary cases over 1–4 MHz, the extracted pulse screen covered
+all 62 PWM clock sinks at all 15 native Liberty/RC corners. Minimum margins
+to the pulse limits were **19.679 ns (×2), 5.491 ns (×4), and 0.577 ns (×8)**.
+The limiting ×8 high pulse was 26.712108 ns at hot SS, 3.0 V, near a
+291.085359 ns reference period. It cleared the required 0.250 ns reserve by
+0.327144 ns. See `char-pulse/native-summary.json` for the witnesses.
+Separate FS/SF transistor checks cover raw/word clocks and sampled selector
+behavior, not full sink-aperture or data-path timing: the PDK has no mixed-corner
+Liberty libraries. These are modeled results, not measured silicon limits.
+
+Results below apply only to the earlier layouts.
+
+### Previous stock CI GDS
 
 The stock GF180 CI process built and packaged GDS SHA-256
 `9e6ace76a0a82797279cdd31949c42c2ace8590b92a0ecca37b16f996065c1bf` locally.
@@ -100,9 +158,10 @@ multipliers and three enable phases passed **1,215/1,215**. Lock took 47–71
 references in that test. These are modeled oscillator inputs to RTL, not
 1,215 transistor-level simulations of the complete controller.
 
-Freeze the characterized GDS. A second hardening of the same RTL needed one
-extra local slew repair and passed digital signoff with +0.066 ns setup and
-+0.127 ns hold. Its pulse characterization does **not** inherit from this GDS.
+The characterized GDS was frozen. A second hardening of the same RTL needed
+one extra local slew repair and passed digital signoff with +0.066 ns setup
+and +0.127 ns hold. Its pulse characterization does **not** inherit from the
+frozen GDS.
 
 Do not submit `bounded-5-signoff`: it passed 13/13 prechecks but its old
 selectable taps have no common FF/SS tuning range. `reciprocal-release-15`
@@ -130,6 +189,8 @@ arcs; this simulation demonstrates behavior, not timing signoff.
 
 The stock release build and the extended characterization build are distinct.
 Timing and waveform results belong to the GDS that produced them.
+Use the matching source revision to reproduce a historical result; these
+commands on the current tree build the remapped design.
 Extracted signoff also rejects missing or nonzero final routing-antenna metrics:
 LibreLane's antenna-report step alone does not reject violations.
 Formal EQY is not run. Macro DRC does not establish full-chip density closure.

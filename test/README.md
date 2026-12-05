@@ -8,6 +8,14 @@ The ordinary pin tests use the supported 4 MHz reference. Monitor levels are
 sampled within each half-cycle; asynchronous reset/disable isolation is
 checked against its 8 ns response budget, not zero-delay RTL scheduling.
 
+The pin regression uses mode-0 SPI on `uio[0]` (CS_N), `uio[1]` (MOSI),
+`uio[2]` (MISO) and `uio[3]` (SCLK). The project may only drive `uio[2]`
+(`uio_oe=0x04`), and only with CS_N low, `ena=1` and reset released.
+`PLL_FORCE_BYPASS` is on `ui_in[0]`; the remaining dedicated inputs are
+ignored. Observe `PWM0`, `PLL_LOCKED`, `PLL_FAULT` and `CLK_MON` on
+`uo_out[0]` through `uo_out[3]`, respectively; `uo_out[7:4]` stay low.
+Read `COMMIT_PENDING` from SPI `STATUS[3]` (address `0x01`), not from a pin.
+
 RTL widths and divider hardware can be overridden:
 
 ```sh
@@ -41,9 +49,11 @@ after genuine ×8 lock. A clean pair preserves lock; repeating the pair with
 one bad interior phase sample per 66-edge window faults on the 16th
 consecutive unqualified reference.
 
-For gate-level simulation, harden the project, copy the final
-`tt_um_justinong_pwm_controller` powered netlist (`*.pnl.v`) to `gate_level_netlist.v`, set
-`PDK_ROOT`, and run `make -B GATES=yes`.
+For gate-level simulation, harden the project with the revised pinout, copy
+the final `tt_um_justinong_pwm_controller` powered netlist (`*.pnl.v`) to
+`gate_level_netlist.v`, set `PDK_ROOT`, and run `make -B GATES=yes`.
+Earlier frozen netlists have the previous pinout; their results do not
+verify the remapped design.
 The gate regression enables the PDK model's uniform 1 ns specify-path arcs
 and runs `test_gate_pll.py`: selected-clock pulse and ratio measurements,
 synthesized-PLL PWM, hardware bypass, and out-of-range fault recovery. The

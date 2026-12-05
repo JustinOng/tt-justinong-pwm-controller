@@ -3,11 +3,11 @@
 import cocotb
 from cocotb.triggers import Timer
 
-from test import setup, cycles
+from test import PLL_FAULT, PLL_LOCKED, PWM0, cycles, setup
 from test_pll import PLL_CONFIG, REFERENCE_NS, assert_clock_ratio, count_rising_edges, wait_for_pll_status
 
 
-async def rising_edges_for(signal, duration_ns, mask=4):
+async def rising_edges_for(signal, duration_ns, mask):
     edges = [0]
     watcher = cocotb.start_soon(count_rising_edges(signal, edges, mask=mask))
     await Timer(duration_ns, unit="ns")
@@ -34,7 +34,7 @@ async def gate_pll_acquires_and_pwm_bypasses(dut, exponent):
     await dev.configure((32, 0, 16 << dev.frac, 0))
     await dev.start()
     pll_pwm_edges = await rising_edges_for(
-        dut.uo_out, ref_period_ns * 128, mask=1
+        dut.uo_out, ref_period_ns * 128, mask=PWM0
     )
     expected = 4 << exponent
     assert abs(pll_pwm_edges - expected) <= 1, (
@@ -43,10 +43,9 @@ async def gate_pll_acquires_and_pwm_bypasses(dut, exponent):
 
     # Hardware bypass is legal while running. It must isolate PWM and switch
     # to the reference without requiring a host STOP or discarding shadows.
-    dev.ui |= 8
-    dev.pins()
+    dev.force_bypass(True)
     await cycles(8)
-    assert not int(dut.uo_out.value) & 0x1B  # PWM, locked, pending, fault
+    assert not int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT)
     assert await dev.read(1) == 0x84  # FORCE_BYPASS, bypass active, not busy
     assert await dev.read(3) == 0x11  # stored bypass, monitor enable retained
     assert await dev.read(4) == 31
@@ -54,7 +53,7 @@ async def gate_pll_acquires_and_pwm_bypasses(dut, exponent):
     await assert_clock_ratio(dut, exponent=0, ref_period_ns=ref_period_ns)
     await dev.start()
     bypass_pwm_edges = await rising_edges_for(
-        dut.uo_out, ref_period_ns * 128, mask=1
+        dut.uo_out, ref_period_ns * 128, mask=PWM0
     )
     assert abs(bypass_pwm_edges - 4) <= 1, (
         f"bypass PWM edges={bypass_pwm_edges}, expected 4"
@@ -76,12 +75,13 @@ async def gate_pll_rejects_out_of_range_reference(dut):
     assert status & (1 << 4), f"out-of-range request did not fault: {status:#x}"
     assert not status & ((1 << 1) | (1 << 6))
     assert status & (1 << 2), "PLL fault did not recover to reference clock"
+    assert int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT) == PLL_FAULT
     assert await dev.read(3) == 0x11
 
     await dev.configure((32, 0, 16 << dev.frac, 0))
     await dev.start()
     bypass_edges = await rising_edges_for(
-        dut.uo_out, ref_period_ns * 128, mask=1
+        dut.uo_out, ref_period_ns * 128, mask=PWM0
     )
     assert abs(bypass_edges - 4) <= 1, (
         f"fault-recovery PWM edges={bypass_edges}, expected 4"

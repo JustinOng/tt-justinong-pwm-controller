@@ -63,7 +63,7 @@ module tt_um_justinong_pwm_controller #(
             bypass_sync <= 0;
             bypass_previous <= 0;
         end else begin
-            bypass_sync <= {bypass_sync[0], ui_in[3]};
+            bypass_sync <= {bypass_sync[0], ui_in[0]};
             bypass_previous <= bypass_sync[1];
         end
     end
@@ -73,10 +73,11 @@ module tt_um_justinong_pwm_controller #(
     wire [31:0] write_data;
     reg [31:0] read_data;
     wire miso;
+    wire spi_cs_n = uio_in[0];
     // Status uses eight mutable bits even when the PWM datapath is narrower.
     pwm_spi_slave #(.PAYLOAD_WIDTH(DUTY_WIDTH < 8 ? 8 : DUTY_WIDTH)) spi (
         .clk(clk), .rst_n(ref_reset_n),
-        .sclk(ui_in[0]), .mosi(ui_in[1]), .cs_n(ui_in[2]),
+        .sclk(uio_in[3]), .mosi(uio_in[1]), .cs_n(spi_cs_n),
         .miso(miso), .reg_address(address),
         .write_strobe(write_strobe), .write_data(write_data),
         .read_data(read_data)
@@ -306,24 +307,23 @@ module tt_um_justinong_pwm_controller #(
     // Clock nets are excluded from ordinary resizer slew repair. Explicit
     // GF180 drive strength meets the external load; RTL models its buffer.
     (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__buf_8 clock_monitor_driver (
-        .I(monitor_clock), .Z(uo_out[2])
+        .I(monitor_clock), .Z(uo_out[3])
     );
     (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__buf_8 lock_status_driver (
         .I(lock_status), .Z(uo_out[1])
     );
 `else
-    assign uo_out[2] = monitor_clock;
+    assign uo_out[3] = monitor_clock;
     assign uo_out[1] = lock_status;
 `endif
 
     assign uo_out[0] = pwm && reset_n && pwm_release && pwm_reset_n;
-    assign uo_out[7:3] = {3'b0, (pll_fault && reset_n && ref_reset_n),
-                        (pending && reset_n && ref_reset_n)};
-    assign uio_out[7:1] = 7'b0;
-    assign uio_out[0] = miso && reset_n && ref_reset_n;
-    assign uio_oe = {7'b0, (!ui_in[2] && ref_reset_n && reset_n)};
+    assign uo_out[2] = pll_fault && reset_n && ref_reset_n;
+    assign uo_out[7:4] = 4'b0;
+    assign uio_out = {5'b0, (miso && reset_n && ref_reset_n), 2'b0};
+    assign uio_oe = {5'b0, (!spi_cs_n && ref_reset_n && reset_n), 2'b0};
 
-    wire _unused = &{uio_in, ui_in[7:4], write_data, 1'b0};
+    wire _unused = &{uio_in[7:4], uio_in[2], ui_in[7:1], write_data, 1'b0};
 endmodule
 
 module pwm_write_gate(input wire clk, input wire write_enable, output wire bank_clk);

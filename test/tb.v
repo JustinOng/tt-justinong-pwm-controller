@@ -26,6 +26,18 @@ module tb #(
   wire [7:0] uo_out;
   wire [7:0] uio_out;
   wire [7:0] uio_oe;
+
+  // Named pin views for the waveform, shared by RTL and gate-level runs.
+  wire pll_force_bypass = ui_in[0];
+  wire spi_cs_n = uio_in[0];
+  wire spi_mosi = uio_in[1];
+  wire spi_miso = uio_out[2];
+  wire spi_miso_oe = uio_oe[2];
+  wire spi_sclk = uio_in[3];
+  wire pwm0 = uo_out[0];
+  wire pll_locked = uo_out[1];
+  wire pll_fault = uo_out[2];
+  wire clk_mon = uo_out[3];
 `ifdef GL_TEST
   wire VPWR = 1'b1;
   wire VGND = 1'b0;

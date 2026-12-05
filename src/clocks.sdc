@@ -32,11 +32,13 @@ if {![info exists pwm_implementation_mode]} {
 set_propagated_clock [all_clocks]
 
 # Interface timing model: 4 ns I/O budget, 72.91 fF loads, and GF180 input
-# drivers. SPI data remains timed to clk.
+# drivers. ref_clk covers FORCE_BYPASS (ui_in[0]), SPI inputs (uio_in[0,1,3]),
+# and MISO data and output enable (uio_out[2], uio_oe[2]). SCLK is sampled
+# by the reference clock, not used as a separate timing clock.
 foreach port [get_ports {ena rst_n ui_in[*] uio_in[*]}] {
     set_input_delay 4.000 -clock [get_clocks ref_clk] -add_delay $port
 }
-foreach port [get_ports {uio_oe[*] uio_out[*] uo_out[1] uo_out[3] uo_out[4] uo_out[5] uo_out[6] uo_out[7]}] {
+foreach port [get_ports {uio_oe[*] uio_out[*] uo_out[1] uo_out[2] uo_out[4] uo_out[5] uo_out[6] uo_out[7]}] {
     set_output_delay 4.000 -clock [get_clocks ref_clk] -add_delay $port
 }
 # PWM data can change on either output transition after a rising PWM edge.
@@ -46,11 +48,11 @@ foreach port [get_ports {uo_out[0]}] {
         set_output_delay 4.000 -clock [get_clocks pwm_dco_clk] -add_delay $port
     }
 }
-# The monitor forwards both clock edges. Time each polarity to the matching
+# CLK_MON (uo_out[3]) forwards both edges. Time each polarity to the matching
 # source edge, not falling-edge clock forwarding as rising-edge data.
 foreach clock [get_clocks -quiet {pwm_ref_clk pwm_dco_clk}] {
-    set_output_delay 4.000 -clock $clock -rise -add_delay [get_ports {uo_out[2]}]
-    set_output_delay 4.000 -clock $clock -clock_fall -fall -add_delay [get_ports {uo_out[2]}]
+    set_output_delay 4.000 -clock $clock -rise -add_delay [get_ports {uo_out[3]}]
+    set_output_delay 4.000 -clock $clock -clock_fall -fall -add_delay [get_ports {uo_out[3]}]
 }
 foreach port [get_ports {uo_out[*] uio_out[*] uio_oe[*]}] {
     set_load -pin_load 0.07291 $port

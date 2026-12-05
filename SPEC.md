@@ -2,7 +2,7 @@
 
 ## Design Specification
 
-**Revision:** 0.4  
+**Revision:** 0.5  
 **Process:** GlobalFoundries GF180MCU  
 **Platform:** Tiny Tapeout  
 **Tile allocation:** 1×1  
@@ -93,7 +93,7 @@ The controller shall consist of the following functional blocks:
                  +--------+--------+
                           |
                   +-------v-------+
- FORCE_BYPASS --->| Clock Manager |
+PLL_FORCE_BYPASS->| Clock Manager |
                   +-------+-------+
                           |
                        CLK_PWM
@@ -167,34 +167,32 @@ The SPI controller shall remain operational independently of the PLL.
 
 | Pin | Signal | Description |
 |---|---|---|
-| `ui_in[0]` | `SPI_SCLK` | SPI serial clock |
-| `ui_in[1]` | `SPI_MOSI` | SPI master data output |
-| `ui_in[2]` | `SPI_CS_N` | Active-low SPI chip select |
-| `ui_in[3]` | `FORCE_BYPASS` | Hardware PLL bypass override |
-| `ui_in[4]` | Reserved | Tie low |
-| `ui_in[5]` | Reserved | Tie low |
-| `ui_in[6]` | Reserved | Tie low |
-| `ui_in[7]` | Reserved | Tie low |
+| `ui_in[0]` | `PLL_FORCE_BYPASS` | Active-high hardware PLL bypass override |
+| `ui_in[7:1]` | Unused | Ignored |
 
 ## 4.3 Dedicated digital outputs
 
-| Pin | Signal |
-|---|---|
-| `uo_out[0]` | PWM channel 0 |
-| `uo_out[1]` | PLL locked |
-| `uo_out[2]` | PWM clock monitor |
-| `uo_out[3]` | Configuration commit pending |
-| `uo_out[4]` | PLL fault |
-| `uo_out[7:5]` | Unused; always zero |
+| Pin | Signal | Description |
+|---|---|---|
+| `uo_out[0]` | `PWM0` | PWM channel 0 |
+| `uo_out[1]` | `PLL_LOCKED` | PLL lock qualified |
+| `uo_out[2]` | `PLL_FAULT` | Sticky PLL fault |
+| `uo_out[3]` | `CLK_MON` | Selected PWM clock monitor |
+| `uo_out[7:4]` | Unused | Always zero |
+
+`COMMIT_PENDING` has no dedicated pin; the host shall read it from SPI `STATUS[3]`.
 
 ## 4.4 Bidirectional pins
 
 | Pin | Direction | Signal |
 |---|---|---|
-| `uio[0]` | Output | SPI MISO |
-| `uio[7:1]` | Input | Reserved |
+| `uio[0]` | Input | `SPI_CS_N`, active-low SPI chip select |
+| `uio[1]` | Input | `SPI_MOSI`, controller data input |
+| `uio[2]` | Output when enabled | `SPI_MISO`, controller data output |
+| `uio[3]` | Input | `SPI_SCLK`, SPI serial clock |
+| `uio[7:4]` | Input | Unused; ignored |
 
-MISO shall be high-impedance while SPI chip select is inactive.
+Only `uio_oe[2]` may be asserted, and only while `SPI_CS_N=0`, `ena=1`, `rst_n=1` and reference-domain reset has released. At all other times MISO shall be high-impedance. All other `uio_oe` bits shall remain zero.
 
 The PWM clock monitor shall be disabled by default.
 
@@ -598,7 +596,7 @@ The update sequence shall be:
 6. All active registers are updated simultaneously.
 7. PWM output logic uses the new configuration for the upcoming period.
 8. Commit acknowledgement crosses back into the reference clock domain.
-9. `COMMIT_PENDING` clears and the host may write the shadow registers again.
+9. `COMMIT_PENDING` clears. After observing this in SPI `STATUS[3]`, the host may write the shadow registers again.
 
 The previous PWM period shall complete using its original configuration.
 
@@ -840,7 +838,7 @@ The absolute permitted operating frequency shall be characterised before tapeout
 
 ## 12.6 Hardware bypass
 
-The `FORCE_BYPASS` input shall override all SPI clock configuration.
+The `PLL_FORCE_BYPASS` input shall override all SPI clock configuration.
 
 When asserted, the clock manager shall disconnect the PLL and select the external reference clock using a safe switching sequence.
 
@@ -862,7 +860,7 @@ Deasserting hardware bypass shall not automatically reconnect the PLL.
 
 The host shall explicitly request PLL operation through SPI.
 
-Hardware bypass and PLL failure shall set the stored `CLOCK_CONFIG.PLL_BYPASS` to one and `PLL_MULT` to zero, preserving `CLK_MONITOR_EN`. Readback shall report this stored configuration; `BYPASS_ACTIVE` shall report actual source selection. No separate remembered PLL request shall be retained. While `FORCE_BYPASS` is asserted, the host shall request only bypass with exponent zero. After deassertion, a fresh legal `CLOCK_CONFIG` write is required to acquire the PLL again, even if it repeats an earlier value.
+Hardware bypass and PLL failure shall set the stored `CLOCK_CONFIG.PLL_BYPASS` to one and `PLL_MULT` to zero, preserving `CLK_MONITOR_EN`. Readback shall report this stored configuration; `BYPASS_ACTIVE` shall report actual source selection. No separate remembered PLL request shall be retained. While `PLL_FORCE_BYPASS` is asserted, the host shall request only bypass with exponent zero. After deassertion, a fresh legal `CLOCK_CONFIG` write is required to acquire the PLL again, even if it repeats an earlier value.
 
 ## 12.7 Software bypass and recovery
 
@@ -969,7 +967,7 @@ Read data shall be captured after decoding the command header and returned durin
 | `0x10` | `DUTY_SHADOW_0` | RW | Zero |
 | `0x11–0x17` | Reserved | — | Zero |
 
-Only duty address `0x10` is implemented. Addresses `0x11–0x17` read zero and ignore writes. `FULL_DUTY_SHADOW` bits 7:1 are ignored and read zero, and `uo_out[7:5]` are zero. `CAPABILITIES[13:10]` reports one channel. `DEVICE_ID` remains `0x50574D38`.
+Only duty address `0x10` is implemented. Addresses `0x11–0x17` read zero and ignore writes. `FULL_DUTY_SHADOW` bits 7:1 are ignored and read zero. `CAPABILITIES[13:10]` reports one channel. `DEVICE_ID` remains `0x50574D38`.
 
 Undefined register addresses shall read as zero.
 
@@ -994,7 +992,7 @@ Address: `0x01`
 | 4 | `PLL_FAULT` | Sticky PLL failure flag |
 | 5 | `CONFIG_ERROR` | Optional sticky diagnostic; may read zero |
 | 6 | `CLOCK_BUSY` | Clock transition or acquisition |
-| 7 | `FORCE_BYPASS` | Hardware bypass status |
+| 7 | `FORCE_BYPASS` | Hardware bypass status from `PLL_FORCE_BYPASS` |
 | 31:8 | Reserved | Read as zero |
 
 ## 14.2 `COMMAND`
@@ -1023,7 +1021,7 @@ From issuing `START` or `COMMIT` until observing `COMMIT_PENDING=0`, the host sh
 
 The host shall allow at least four reference-clock cycles after STOP takes effect and wait for `CLOCK_BUSY=0` before configuration writes or START. STOP does not cancel PLL acquisition or change clock selection. Fault recovery and hardware bypass shall use the same held-reset cancellation mechanism, additionally performing their clock transition.
 
-Reset/project disable shall have priority over all other actions; detected PLL faults and a new hardware bypass assertion shall have priority over host commands, and STOP shall have priority over a simultaneous transfer completion. A continuously asserted `FORCE_BYPASS` shall still permit START and PWM operation on the reference clock after recovery. `CLEAR_ERRORS` shall clear sticky diagnostics only, without retrying the PLL or changing configuration. A fault detected in the same reference cycle shall win over clearing its flag.
+Reset/project disable shall have priority over all other actions; detected PLL faults and a new hardware bypass assertion shall have priority over host commands, and STOP shall have priority over a simultaneous transfer completion. A continuously asserted `PLL_FORCE_BYPASS` shall still permit START and PWM operation on the reference clock after recovery. `CLEAR_ERRORS` shall clear sticky diagnostics only, without retrying the PLL or changing configuration. A fault detected in the same reference cycle shall win over clearing its flag.
 
 ## 14.3 `CLOCK_CONFIG`
 
@@ -1046,7 +1044,7 @@ Example settings:
 | `0x06` | PLL ×8 |
 | `0x16` | PLL ×8 with clock monitor |
 
-The host shall write clock configuration only while `RUNNING=0`, `COMMIT_PENDING=0` and `CLOCK_BUSY=0`, after the STOP settling interval if applicable. For bypass, it shall use `PLL_BYPASS=1` and `PLL_MULT=0`; otherwise it shall use an implemented exponent in `1..MAX_PLL_MULT`, with `ENABLE_PLL=1` and `FORCE_BYPASS=0`. Unsupported settings are host errors under Section 14.0, not automatic bypass requests.
+The host shall write clock configuration only while `RUNNING=0`, `COMMIT_PENDING=0` and `CLOCK_BUSY=0`, after the STOP settling interval if applicable. For bypass, it shall use `PLL_BYPASS=1` and `PLL_MULT=0`; otherwise it shall use an implemented exponent in `1..MAX_PLL_MULT`, with `ENABLE_PLL=1` and `PLL_FORCE_BYPASS=0`. Unsupported settings are host errors under Section 14.0, not automatic bypass requests.
 
 A legal write requesting PLL operation shall start acquisition and assert `CLOCK_BUSY`. It shall clear only after qualified source selection or completed fault recovery to bypass. The host shall inspect `BYPASS_ACTIVE` and `PLL_FAULT` to distinguish those outcomes. PLL lock shall read zero in bypass. All legal clock writes shall leave PWM stopped.
 
@@ -1475,6 +1473,17 @@ The following application-level tests shall be performed:
 - Optical testing with an external LED driver.
 
 Where practical, optical output should be measured using a photodiode to quantify brightness linearity and temporal modulation.
+
+## 21.5 Pin-interface verification
+
+| Test | Expected result |
+|---|---|
+| Mode-0 SPI access on `uio[3:0]` | Register reads and writes use the mapping in Section 4.4 |
+| SPI deselect, reset or project disable | All `uio_oe` bits are zero, including MISO |
+| SPI select after reset release with the project enabled | `uio_oe` is `0x04`; only MISO is driven |
+| START/COMMIT and cancellation | Pending is observed over SPI `STATUS[3]`, never on a dedicated pin |
+| PLL bypass, lock and fault with clock monitor enabled | `PLL_FORCE_BYPASS` is on `ui_in[0]`; lock, fault and monitor are on `uo_out[1]`, `[2]` and `[3]` |
+| Toggle unused inputs | No effect on operation; `uo_out[7:4]` stay low |
 
 # 22. Physical implementation requirements
 
