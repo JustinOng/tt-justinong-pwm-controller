@@ -3,8 +3,8 @@
 
 // SPI and supervision remain on clk even if the PLL clock fails.
 module tt_um_justinong_pwm_controller #(
-    parameter PWM_WIDTH = 16,
-    parameter FRAC_WIDTH = 4,
+    parameter PWM_WIDTH = 12,
+    parameter FRAC_WIDTH = 3,
     parameter ENABLE_TICK_DIV = 0
 ) (
     input  wire [7:0] ui_in,
@@ -73,7 +73,8 @@ module tt_um_justinong_pwm_controller #(
     wire [31:0] write_data;
     reg [31:0] read_data;
     wire miso;
-    pwm_spi_slave spi (
+    // Status uses eight mutable bits even when the PWM datapath is narrower.
+    pwm_spi_slave #(.PAYLOAD_WIDTH(DUTY_WIDTH < 8 ? 8 : DUTY_WIDTH)) spi (
         .clk(clk), .rst_n(ref_reset_n),
         .sclk(ui_in[0]), .mosi(ui_in[1]), .cs_n(ui_in[2]),
         .miso(miso), .reg_address(address),
@@ -81,16 +82,13 @@ module tt_um_justinong_pwm_controller #(
         .read_data(read_data)
     );
 
-    // Header decoding settles many reference clocks before payload completion.
-    // Register it so address shifting cannot feed the PWM stop/load critical path.
-    reg [8:0] register_select;
-    reg duty_select;
-    integer decode_index;
-    always @(posedge clk) begin
-        for (decode_index = 0; decode_index < 9; decode_index = decode_index + 1)
-            register_select[decode_index] <= address == decode_index[6:0];
-        duty_select <= address == 7'h10;
+    // Address is stable throughout the 32-bit payload and write strobe.
+    wire [8:0] register_select;
+    genvar decode_index;
+    for (decode_index = 0; decode_index < 9; decode_index = decode_index + 1) begin : g_address
+        assign register_select[decode_index] = address == decode_index[6:0];
     end
+    wire duty_select = address == 7'h10;
 
     reg [PWM_WIDTH-1:0] period_shadow;
     reg [DUTY_WIDTH-1:0] duty_shadow;
@@ -251,24 +249,32 @@ module tt_um_justinong_pwm_controller #(
         .tick_exp(tick_exp), .running(core_running), .pending(core_pending), .pwm(pwm)
     );
 
+    // The two wide reference banks each share a write strobe. One low-phase
+    // latch per bank replaces feedback muxes; reset is independent of clocks.
+    wire period_write_clk, duty_write_clk;
+    pwm_write_gate period_gate(clk, write_strobe && register_select[4], period_write_clk);
+    pwm_write_gate duty_gate(clk, write_strobe && duty_select, duty_write_clk);
+    always @(posedge period_write_clk or negedge ref_reset_n) begin
+        if (!ref_reset_n) period_shadow <= RESET_PERIOD;
+        else period_shadow <= write_data[PWM_WIDTH-1:0];
+    end
+    always @(posedge duty_write_clk or negedge ref_reset_n) begin
+        if (!ref_reset_n) duty_shadow <= 0;
+        else duty_shadow <= write_data[DUTY_WIDTH-1:0];
+    end
+
     always @(posedge clk or negedge ref_reset_n) begin
         if (!ref_reset_n) begin
-            period_shadow <= RESET_PERIOD;
             full_shadow <= 0;
             depth_shadow <= 0;
             tick_exp <= 0;
-            duty_shadow <= 0;
         end else if (write_strobe) begin
-            if (register_select[4])
-                period_shadow <= write_data[PWM_WIDTH-1:0];
             if (register_select[5])
                 full_shadow <= write_data[0];
             if (register_select[7])
                 depth_shadow <= write_data[DEPTH_WIDTH-1:0];
             if (register_select[8])
                 tick_exp <= ENABLE_TICK_DIV != 0 ? write_data[2:0] : 3'b0;
-            if (duty_select)
-                duty_shadow <= write_data[DUTY_WIDTH-1:0];
         end
     end
 
@@ -318,4 +324,14 @@ module tt_um_justinong_pwm_controller #(
     assign uio_oe = {7'b0, (!ui_in[2] && ref_reset_n && reset_n)};
 
     wire _unused = &{uio_in, ui_in[7:4], write_data, 1'b0};
+endmodule
+
+module pwm_write_gate(input wire clk, input wire write_enable, output wire bank_clk);
+`ifdef SYNTHESIS
+    gf180mcu_fd_sc_mcu7t5v0__icgtp_2 gate (.CLK(clk), .E(write_enable), .TE(1'b0), .Q(bank_clk));
+`else
+    reg enable_latched;
+    always @* if (!clk) enable_latched = write_enable;
+    assign bank_clk = clk && enable_latched;
+`endif
 endmodule

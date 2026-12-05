@@ -5,8 +5,8 @@
    that can be driven / tested by the cocotb test.py.
 */
 module tb #(
-    parameter PWM_WIDTH = 16,
-    parameter FRAC_WIDTH = 4,
+    parameter PWM_WIDTH = 12,
+    parameter FRAC_WIDTH = 3,
     parameter ENABLE_TICK_DIV = 0
 ) ();
 

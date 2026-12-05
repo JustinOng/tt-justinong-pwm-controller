@@ -1,20 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-# Four fixed dlyc cells alone bound each ring half-cycle. These conservative
-# periods include early derating; the mux, ring inverters and routing only add
-# delay. Retain faster acquisition bounds, but never relax below 32 MHz.
-if {[string match *_ff_* $corner_name]} {
-    set oscillator_period 9.000
-} elseif {[string match *_tt_* $corner_name]} {
-    set oscillator_period 17.000
-} elseif {[string match *_ss_* $corner_name]} {
-    set oscillator_period 31.250
-} else {
-    error "Unknown oscillator timing corner $corner_name"
+# Both clocks run during acquisition. Extracted proofs must bound the complete
+# fixed ring and the shortest divider output interval, not just average rates.
+# Minimum raw period and high time (ns). The extracted ring proof must
+# independently exceed both by 0.250 ns on this same routed corner. Do not
+# use half the nominal period to time the rising-to-falling divider path.
+switch -glob -- $corner_name {
+    *_ff_n40C_3v60 {set limits {2.960 1.260 15.000}}
+    *_ff_125C_3v60 {set limits {4.420 1.940 15.000}}
+    *_tt_025C_3v30 {set limits {5.590 2.540 17.500}}
+    *_ss_n40C_3v00 {set limits {8.110 3.820 17.500}}
+    *_ss_125C_3v00 {set limits {11.900 5.600 17.500}}
+    default {error "Unknown oscillator timing corner $corner_name"}
 }
-create_clock -name dco_clk -period $oscillator_period [get_pins pll.dco.clock_driver/Z]
-create_clock -name guard_clk -period $oscillator_period [get_pins pll.dco.tuning_guard/Z]
-set_clock_transition 3.000 [get_clocks -quiet {dco_clk guard_clk feedback_clk pwm_dco_clk}]
-set_clock_uncertainty 0.250 [get_clocks {dco_clk guard_clk}]
+lassign $limits raw_period raw_high pll_period
+create_clock -name raw_clk -period $raw_period -waveform [list 0 $raw_high] \
+    [get_pins pll.dco.clock_driver/Z]
+create_clock -name dco_clk -period $pll_period [pwm_pll_root]
+set_clock_transition 3.000 [get_clocks -quiet {raw_clk dco_clk pwm_dco_clk}]
+set_clock_uncertainty 0.250 [get_clocks {raw_clk dco_clk}]
 set_propagated_clock [all_clocks]
 # Regenerate CDC budgets from this corner's minimum oscillator period, rather
 # than forcing slow-corner cells to meet the fast-corner's absolute delays.

@@ -56,7 +56,15 @@ if {$pwm_extracted_spef ne ""} {
             trace remove execution detailed_placement enter pwm_finish_extracted_repair
             repair_design -slew_margin $::env(GRT_DESIGN_REPAIR_MAX_SLEW_PCT) -cap_margin 5 -verbose
             puts "Before ECO legalization: setup [sta::worst_slack -max], slew violations [sta::max_slew_violation_count]"
-            global_placement -incremental -density 0.95 -skip_io
+            # Cells already have detailed routes on input. Size the ECO by
+            # legal site area, not the placer's extra virtual area per pin.
+            # Detailed legalization and a fresh DRC-clean route are mandatory.
+            # The last stock repair changes cell drive, not the floorplan.
+            # STEP_ID is shared by all repeats; STEP_DIR identifies this one.
+            if {![info exists ::pwm_local_eco] &&
+                ![string match *-openroad-repairdesignpostgrt-5 [file tail $::env(STEP_DIR)]]} {
+                global_placement -incremental -density 0.98 -disable_pin_density_adjust -skip_io
+            }
         }
         trace add execution detailed_placement enter pwm_finish_extracted_repair
     }

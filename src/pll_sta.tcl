@@ -25,6 +25,13 @@ proc pwm_reg_pins {pattern pin expected} {
     return $result
 }
 
+proc pwm_pll_root {} {
+    # Physically separate clock loads from the divider's raw-domain feedback.
+    set root [get_pins pll.pll_output_driver/Z]
+    if {[llength $root] != 1} {error "Missing registered PLL clock buffer"}
+    return $root
+}
+
 # Reapply after a corner changes the oscillator clock. These are physical CDC
 # bounds, not synchronous phase checks. A Gray word must settle in less than
 # one source period; reserve half that period plus 0.5 ns for launch-clock skew.
@@ -35,14 +42,10 @@ proc pwm_reg_pins {pattern pin expected} {
 proc pwm_apply_cdc_bounds {} {
     set period [get_property [get_clocks dco_clk] period]
     set gray_bound [expr {$period / 2.0 - 0.500}]
-    set gray_q [pwm_reg_pins {^pll[.](dco_gray_count\[[0-5]\]|dco_binary_count\[6\])$} CLK 7]
+    set gray_q [pwm_reg_pins {^pll[.](edge_gray\[[0-5]\]|edge_binary\[6\])$} CLK 7]
     set gray_d [pwm_reg_pins {^pll[.]gray_sync1\[[0-6]\]$} D 7]
     set_max_delay $gray_bound -ignore_clock_latency -from $gray_q -to $gray_d
     set_min_delay 0.000 -ignore_clock_latency -from $gray_q -to $gray_d
-    set tune_q [pwm_reg_pins {^pll[.]dco[.]tune_word\[[0-3]\]$} CLK 4]
-    set tune_d [pwm_reg_pins {^pll[.]dco[.]tune_meta\[[0-3]\]$} D 4]
-    set_max_delay $gray_bound -ignore_clock_latency -from $tune_q -to $tune_d
-    set_min_delay 0.000 -ignore_clock_latency -from $tune_q -to $tune_d
     set shadows [pwm_reg_pins {^(core[.])?(period_shadow|duty_shadow.*|full_shadow|depth_shadow|tick_exp)(\[.*)?$} CLK -1]
     if {[llength $shadows] == 0} {error "No bundled-data shadow registers found"}
     set capture_clock pwm_ref_clk
@@ -66,13 +69,13 @@ proc pwm_apply_clock_exceptions {} {
         -to [pwm_reg_pins {^req_sync\[0\]$} D 1]
     set_false_path -from [pwm_reg_pins {^acknowledge$} CLK 1] \
         -to [pwm_reg_pins {^ack_sync\[0\]$} D 1]
-
     pwm_apply_cdc_bounds
-    # Multiplier is latched during the manager's eight-reference-cycle drain.
-    # Bound its decode below one 250 ns reference cycle; it is already stable
-    # long before the oscillator starts, not a live asynchronous control bus.
+
+    # Mode bits settle during the manager's disabled interval and stay fixed
+    # for the entire acquisition/run. Only these two launch flops are static.
     set mult_q [pwm_reg_pins {^pll[.]mult_active\[[01]\]$} CLK 2]
-    set mult_d [pwm_reg_pins {^pll[.](feedback_div_count\[[01]\]|feedback_clk)$} D 3]
+    set mult_d [all_registers -clock raw_clk -data_pins]
+    if {![llength $mult_d]} {error "Missing raw-clock divider endpoints"}
     set_max_delay 16.000 -ignore_clock_latency -from $mult_q -to $mult_d
     set_min_delay 0.000 -ignore_clock_latency -from $mult_q -to $mult_d
 
@@ -101,20 +104,14 @@ proc pwm_apply_clock_exceptions {} {
             -through [get_ports {uo_out[2]}] -to [get_clocks pwm_ref_clk]
     }
 
-    # Only the first PFD sampling stage is asynchronous. The common UP/DOWN
-    # pair crosses a second stage before phase decode; both subsequent stages
-    # and the tuning-word saturation logic retain ordinary setup/hold checks.
-    set_false_path -from [pwm_reg_pins {^pll[.]pfd_(up|down)$} CLK 2] \
-        -to [pwm_reg_pins {^pll[.]phase_sample\[[01]\]$} D 2]
-    # The delayed common reset's RN-low duration and skew are independently
-    # checked against extracted RC in pll_physical_checks.tcl at every corner.
-    set_false_path -to [pwm_reg_pins {^pll[.]pfd_(up|down)$} RN 2]
+    # Only the first phase and reference sampling stages cross clock domains.
+    set_false_path -from [get_ports clk] -to [pwm_reg_pins {^pll[.]ref_sync1$} D 1]
+    set_false_path -from [pwm_reg_pins {^pll[.]phase_good_raw$} CLK 1] \
+        -to [pwm_reg_pins {^pll[.]phase_good_sync1$} D 1]
 
-    # These are asynchronous-reset receivers, not ordinary data paths.
-    # DCO reset release is checked against the actual Liberty recovery arcs
-    # and the earliest extracted first clock edge in pll_physical_checks.tcl.
-    # PWM reset release passes through its two-stage synchronizer.
+    # Only documented asynchronous reset receivers. In particular raw_ready
+    # to raw-domain synchronous data and ordinary same-clock paths stay timed.
     set_false_path -to [pwm_reg_pins {^(pwm_reset_sync\[0\]|core[.]rst_n)$} RN 2]
-    set_false_path -to [pwm_reg_pins {^pll[.](dco_binary_count\[[0-6]\]|dco_gray_count\[[0-5]\]|feedback_div_count\[[01]\]|feedback_clk)$} RN 16]
-    set_false_path -to [pwm_reg_pins {^pll[.]dco[.]tune_(meta|active)\[[0-3]\]$} R 8]
+    set_false_path -to [pwm_reg_pins {^pll[.](raw_reset_pipe\[0\]|raw_ready)$} RN 2]
+    set_false_path -to [pwm_reg_pins {^pll[.](edge_binary\[[0-6]\]|edge_gray\[[0-5]\])$} RN 13]
 }

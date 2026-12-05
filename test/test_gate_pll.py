@@ -4,21 +4,7 @@ import cocotb
 from cocotb.triggers import Timer
 
 from test import setup, cycles
-from test_pll import assert_clock_ratio, count_rising_edges, wait_for_pll_status
-
-
-PLL_X2_MONITOR = 0x12
-PLL_X8_MONITOR = 0x16
-
-
-async def terminal_pll_status(dev, timeout_reads=32):
-    for _ in range(timeout_reads):
-        status = await dev.read(1)
-        if status & (1 << 6):
-            continue
-        if status & (1 << 4) or status & (1 << 1):
-            return status
-    raise AssertionError("gate-level PLL neither locked nor reported a fault")
+from test_pll import PLL_CONFIG, REFERENCE_NS, assert_clock_ratio, count_rising_edges, wait_for_pll_status
 
 
 async def rising_edges_for(signal, duration_ns, mask=4):
@@ -30,29 +16,29 @@ async def rising_edges_for(signal, duration_ns, mask=4):
 
 
 @cocotb.test()
-async def gate_pll_acquires_and_pwm_bypasses(dut):
-    """The synthesized DCO locks at the rate of the PDK specify-delay model."""
-    # A 320 ns reference requests a 40 ns x8 clock, within the uniform 1 ns
-    # specify model's tap range. Extracted STA separately checks physical PVT.
-    ref_period_ns = 320
+@cocotb.parametrize(exponent=(1, 2, 3))
+async def gate_pll_acquires_and_pwm_bypasses(dut, exponent):
+    """Exercise all ratios, endpoints and an interior reference on the gates."""
+    ref_period_ns = REFERENCE_NS[exponent - 1]
     dev = await setup(dut, period_ns=ref_period_ns)
     assert dev.pll, "gate netlist does not advertise PLL capability"
 
-    await dev.write(3, PLL_X8_MONITOR)
+    await dev.write(3, PLL_CONFIG[exponent])
     status = await wait_for_pll_status(dev, True)
     assert status & (1 << 1)
     assert not status & ((1 << 2) | (1 << 4) | (1 << 6))
 
     # Monitor forwarding is enabled after acquisition; verify the measured
     # oscillator ratio, not merely the lock bit or internal implementation.
-    await assert_clock_ratio(dut, exponent=3, ref_period_ns=ref_period_ns)
+    await assert_clock_ratio(dut, exponent=exponent, ref_period_ns=ref_period_ns)
     await dev.configure((32, 0, 16 << dev.frac, 0))
     await dev.start()
     pll_pwm_edges = await rising_edges_for(
         dut.uo_out, ref_period_ns * 128, mask=1
     )
-    assert abs(pll_pwm_edges - 32) <= 1, (
-        f"PLL PWM edges={pll_pwm_edges}, expected 32 in 128 reference cycles"
+    expected = 4 << exponent
+    assert abs(pll_pwm_edges - expected) <= 1, (
+        f"PLL PWM edges={pll_pwm_edges}, expected {expected} in 128 reference cycles"
     )
 
     # Hardware bypass is legal while running. It must isolate PWM and switch
@@ -78,15 +64,15 @@ async def gate_pll_acquires_and_pwm_bypasses(dut):
 
 @cocotb.test()
 async def gate_pll_rejects_out_of_range_reference(dut):
-    """A deliberately slow reference exceeds the specify-model DCO range."""
-    # At the longest tap the 1 ns arcs give roughly 27 ns one-way (~54 ns
-    # period); x2 at 250 ns requires 125 ns, outside this model's range.
-    ref_period_ns = 250
+    """Exceed the reciprocal frame timer without overclocking host SPI logic."""
+    # 12 us is well past the maximum frame length of the ~10 ns specify
+    # raw oscillator; x2 at any legal 1–4 MHz reference must not fault.
+    ref_period_ns = 12_000
     dev = await setup(dut, period_ns=ref_period_ns)
     assert dev.pll, "gate netlist does not advertise PLL capability"
 
-    await dev.write(3, PLL_X2_MONITOR)
-    status = await terminal_pll_status(dev)
+    await dev.write(3, PLL_CONFIG[1])
+    status = await wait_for_pll_status(dev, False)
     assert status & (1 << 4), f"out-of-range request did not fault: {status:#x}"
     assert not status & ((1 << 1) | (1 << 6))
     assert status & (1 << 2), "PLL fault did not recover to reference clock"

@@ -2,7 +2,7 @@
 
 ## Design Specification
 
-**Revision:** 0.3  
+**Revision:** 0.4  
 **Process:** GlobalFoundries GF180MCU  
 **Platform:** Tiny Tapeout  
 **Tile allocation:** 1×1  
@@ -12,12 +12,13 @@
 ## Current implementation profile
 
 The controller implements one PWM channel. The 1×1 profile uses
-`PWM_WIDTH=16`, `FRAC_WIDTH=4`, and `ENABLE_TICK_DIV=0`, with an integrated
-experimental ADPLL supporting ×2/×4/×8.
+`PWM_WIDTH=12`, `FRAC_WIDTH=3`, and `ENABLE_TICK_DIV=0`. The wider 16+4
+profile remains a parameterization, not the tapeout configuration.
 
-The maximum external reference input is **4 MHz** (minimum period **250 ns**).
-The maximum PLL multiplier is **×8**, giving a maximum selected PWM clock of
-**32 MHz** (minimum period **31.25 ns**). Reference bypass is limited to 4 MHz.
+The reciprocal PLL targets a continuous **1–4 MHz** reference with a 50% duty
+cycle and ×2/×4/×8 multiplication. Maximum **average** selected frequency is
+32 MHz; fractional division means 31.25 ns is not an instantaneous minimum.
+Reference bypass is limited to 4 MHz. See README for qualification status.
 
 ---
 
@@ -53,15 +54,15 @@ The design shall prioritise usable optical brightness resolution over nominal nu
 | Technology | GF180MCU |
 | Tile allocation | 1×1 |
 | PWM channels | 1 |
-| Physical counter width | 16 bits |
-| Fractional duty width | 4 bits |
-| Combined duty register | 20 bits |
+| Physical counter width | 12 bits in the 1×1 PLL profile |
+| Fractional duty width | 3 bits in the 1×1 PLL profile |
+| Combined duty register | 15 implemented bits, fixed 32-bit SPI transfer |
 | PWM frequency | 2–4 kHz application target |
 | PWM alignment | Edge-aligned |
 | PWM polarity | Active high |
 | Duty-cycle range | 0–100% |
-| Reference clock input | Maximum 4 MHz |
-| PWM clock frequency | Maximum 32 MHz after PLL |
+| Reference clock input | 1–4 MHz in PLL mode |
+| PWM clock frequency | Up to 32 MHz average after PLL |
 | PLL multiplier | ×1 bypass, ×2, ×4, ×8 |
 | Dithering | Bit-reversed temporal |
 | Dithering depth | SPI configurable |
@@ -210,8 +211,8 @@ Deasserting `ena` shall assert the same reset as `rst_n=0` throughout the design
 The PWM core shall be parameterised using the following constants:
 
 ```verilog
-parameter PWM_WIDTH       = 16;
-parameter FRAC_WIDTH      = 4;
+parameter PWM_WIDTH       = 12;
+parameter FRAC_WIDTH      = 3;
 parameter ENABLE_TICK_DIV = 0;
 ```
 
@@ -762,94 +763,61 @@ Where \(K\) is configured through SPI.
 
 The PLL shall not require external analog signals.
 
-The supported multiplier range shall be limited by the oscillator tuning range and the maximum safe PWM clock frequency.
-
-The external reference shall not exceed 4 MHz. The maximum supported
-multiplier shall be ×8 and the selected PWM clock shall not exceed 32 MHz.
+The raw oscillator, measurement range, divider pulse widths, and digital
+timing must all support the operating envelope. A frequency lock indication
+alone does not satisfy this requirement.
 
 ## 12.2 PLL architecture
 
-```text
-                +-------------------+
- CLK_REF ------>| Phase/Frequency   |<-------------+
-                | Detector          |              |
-                +---------+---------+              |
-                          |                        |
-                +---------v---------+              |
-                | Digital Loop      |              |
-                | Filter            |              |
-                +---------+---------+              |
-                          |                        |
-                +---------v---------+              |
-                | Digitally         |              |
-                | Controlled        |              |
-                | Oscillator        |              |
-                +---------+---------+              |
-                          |                        |
-                       CLK_PLL                     |
-                          |                        |
-                          +----> Divide by 2^K ----+
-                          |
-                          v
-                     Clock Manager
-```
+A fixed ring supplies the timebase. The digital loop observes reference edges
+through a synchronizer, measures the interval between complete reference
+cycles, and measures the phase of the **output** relative to the sampled
+reference. The host changes the multiplier only with the PLL disabled.
 
-The PLL shall contain:
+## 12.3 Oscillator and fractional divider
 
-- Phase/frequency detector.
-- Digital loop filter.
-- Digitally controlled ring oscillator.
-- Programmable binary feedback divider.
-- Lock detector.
-- Acquisition timeout.
-- Oscillator activity monitor.
-- Oscillator enable and shutdown control.
+Explicit GF180 cells implement the enable gate, delay and inversions.
+The ring shall shut down in bypass; feedback geometry and route loading
+shall be included in characterization. No live tap switching is required.
+The divider distributes each programmed interval across `2 × multiplier`
+output transitions. Registered high/low data shall be stable before selection;
+the output clock tree shall not be driven by an unregistered divider decode.
 
-## 12.3 Digitally controlled oscillator
+## 12.4 Tracking and PWM clock quality
 
-The oscillator shall use explicitly instantiated GF180 standard cells or an appropriately implemented technology-specific oscillator macro.
+The loop adjusts the measured reference interval by up to one raw tick
+using output phase feedback. Out-of-range measurements do not overwrite
+the last valid divider program. Acquisition starts only after measuring a
+complete reference period.
 
-Possible implementations include selectable delay stages, digitally controlled delay paths or selectable ring lengths.
+For target output period `P = 1 / (f_REF × multiplier)`, the stationary
+locked PWM clock acceptance screen is:
 
-The initial target shall be a four-bit to six-bit oscillator tuning word.
+- Each high and low interval in `[P/4, 3P/4]`.
+- Each rising-to-rising interval in `[P/2, 3P/2]`.
+- Cumulative rising-edge count excursion no greater than one reference
+  period's worth of output edges, without accumulating frequency error.
+- No missing or runt pulses; report observed jitter and acquisition time.
 
-The oscillator shall support:
+Test asynchronous initial phases, integer and half-integer raw/reference
+ratios, and slow frequency drift. Characterize the routed oscillator at PVT
+and verify that the digital circuitry can operate at its fastest modeled
+rate. These criteria are not a precision-jitter or optical specification.
 
-- A sufficient frequency tuning range.
-- Reliable startup.
-- Reasonably monotonic tuning.
-- Controlled frequency adjustments.
-- Complete shutdown when bypassed.
-- Characterisation across process, voltage and temperature.
+After observing a valid in-window phase, the ×8 divider uses the preceding
+raw timestamp interval to qualify a correction adjacent to an aligned
+eight-tick word. If `T mod 8 = 1` and `Tprev mod 8` is 5, 6, or 7, use
+`T−1`; if `T mod 8 = 7` and `Tprev mod 8` is 1, 2, or 3, use `T+1`.
+The aligned word itself stays neutral. The ×2 and ×4 correction rules and
+lock/fault discriminator are unchanged. This is a pulse-quality guard, not
+a relaxation of the phase lock criterion.
 
-The oscillator implementation shall be isolated from the technology-independent RTL.
-
-Combinational feedback paths shall be preserved through synthesis and physical implementation using localised constraints.
-
-## 12.4 Digital loop filter
-
-A low-area digital loop filter shall be used.
-
-A first-order or bang-bang controller is preferred over arithmetic-intensive proportional-integral implementations.
-
-Conceptual operation:
-
-```text
-Feedback too slow:
-    Increase DCO frequency
-
-Feedback too fast:
-    Decrease DCO frequency
-
-Feedback sufficiently aligned:
-    Maintain current tuning code
-```
-
-The oscillator tuning code shall saturate at its minimum and maximum values.
-
-The loop shall not wrap around its tuning range.
-
-The phase/frequency detector shall support acquisition from arbitrary starting phase and frequency differences.
+For stationary locked operation, a one-raw-tick synchronized timestamp
+delay is bounded at the endpoints of an adjacent pair; it is not charged
+twice to `Tprev + T`, because the shared timestamp cancels. The consecutive
+interval proof does not qualify startup or abrupt in-range reference changes.
+Stationary tapeout qualification requires a guard reserve of at least 0.25 ns
+at every exposed PWM sink, in addition to the width limits above.
 
 ## 12.5 PLL lock detection
 
@@ -1162,12 +1130,12 @@ Only address `0x10` is implemented. Addresses `0x11–0x17` read zero and ignore
 
 The duty-cycle registers shall use the fixed-point representation defined in Section 6.
 
-For the baseline 16+4-bit implementation:
+For the 12+3 physical-build profile:
 
 ```text
-Bits 19:4 = Integer duty count
-Bits  3:0 = Fractional duty count
-Bits 31:20 = Reserved
+Bits 14:3 = Integer duty count
+Bits  2:0 = Fractional duty count
+Bits 31:15 = Reserved
 ```
 
 The register format shall be determined by the widths reported in `CAPABILITIES`.
@@ -1280,7 +1248,8 @@ The host should use a calibrated optical transfer function instead of a simple g
 
 ## 16.3 Low-brightness example
 
-Assume:
+This numerical example is for a **wider 16+4 parameterization**, not the
+12+3 tile. Assume:
 
 ```text
 Reference clock:       4 MHz
@@ -1324,15 +1293,15 @@ For example, a 1.953125 ns average pulse width is generated using one physical 3
 
 # 17. Recommended operating profiles
 
-These settings use a 4 MHz reference and no tick division. PLL operation
-requires successful acquisition within the characterised oscillator range.
+These arithmetic profiles fit the 12+3 tile with a 4 MHz reference and no
+tick division. PLL rows require successful acquisition and timing closure.
 
 | Profile | Clock source | PWM clock | PWM frequency | Dither bits | Minimum pulse rate | Average resolution |
 |---|---|---:|---:|---:|---:|---:|
 | PLL bypass | Reference | 4 MHz | 2 kHz | 3 | 250 Hz | 13.97 bits |
 | Low multiplier | PLL ×2 | 8 MHz | 2 kHz | 3 | 250 Hz | 14.97 bits |
-| Standard LED | PLL ×8 | 32 MHz | 4 kHz | 4 | 250 Hz | 16.97 bits |
-| High pulse repetition | PLL ×8 | 32 MHz | 8 kHz | 4 | 500 Hz | 15.97 bits |
+| Standard LED | PLL ×4 | 16 MHz | 4 kHz | 3 | 500 Hz | 14.97 bits |
+| High pulse repetition | PLL ×8 | 32 MHz | 8 kHz | 3 | 1 kHz | 14.97 bits |
 
 The standard LED profile shall be the primary performance target.
 
@@ -1545,9 +1514,10 @@ The controller shall provide:
 - Hardware and software clock bypass.
 - One-tile GF180 physical implementation for the selected profile; fit is not claimed until final GDS is available.
 
-The integrated PLL may remain experimental, provided its failure cannot interfere with the minimum acceptable functionality.
+Bypass alone is not acceptance of the all-PVT PLL. A release advertised
+for multiplication must additionally satisfy §12 across its specified range.
 
-## 23.2 Target implementation
+## 23.2 Wider-profile performance target (not the 1×1 PLL configuration)
 
 ```text
 PWM channels:          1

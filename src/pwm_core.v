@@ -3,8 +3,8 @@
 
 // Selected-clock PWM engine. Shadow data stays stable until acknowledgement.
 module pwm_core #(
-    parameter PWM_WIDTH = 16,
-    parameter FRAC_WIDTH = 4,
+    parameter PWM_WIDTH = 12,
+    parameter FRAC_WIDTH = 3,
     parameter ENABLE_TICK_DIV = 0
 ) (
     input wire clk,

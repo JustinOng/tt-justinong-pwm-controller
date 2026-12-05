@@ -66,23 +66,67 @@ class ResetEnvelopeTests(unittest.TestCase):
         self.assertEqual(cell_limits(cell, "CLK", TEMPLATES, 3),
                          {"high": 1.9, "low": 2.0, "period": 4.1})
 
-    def test_falling_edge_clock_and_sample_setup(self):
+    def test_falling_edge_clock_requires_its_period_polarity(self):
         clock = CLOCK.replace("CLK", "CLKN").replace(
             'rise_constraint(scalar) { values("4.1"); }',
             'fall_constraint(scalar) { values("4.1"); }')
-        data = '''pin(D) {
-            timing() { timing_type : setup_falling; related_pin : "CLKN";
-                fall_constraint(scalar) { values("0.6"); }
-                rise_constraint(scalar) { values("0.8"); }
+        self.assertEqual(cell_limits(clock, "CLKN", TEMPLATES, 3)["period"], 4.1)
+        with self.assertRaises(ValueError):
+            cell_limits(CLOCK.replace("CLK", "CLKN"), "CLKN", TEMPLATES, 3)
+
+    def test_wrong_edge_reset_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Unexpected falling-edge reset"):
+            cell_limits(RESET.replace("recovery_rising", "recovery_falling"),
+                        "RN", TEMPLATES, 3)
+
+    def test_both_period_polarities_are_enveloped(self):
+        clock = CLOCK.replace(
+            'rise_constraint(scalar) { values("4.1"); }',
+            'rise_constraint(scalar) { values("4.1"); }'
+            'fall_constraint(scalar) { values("4.2"); }')
+        self.assertEqual(cell_limits(clock, "CLK", TEMPLATES, 3)["period"], 4.2)
+
+    def test_reference_sample_aperture_envelopes_setup_and_hold(self):
+        cell = '''pin(D) {
+            timing() { timing_type : setup_rising; related_pin : "CLK";
+                rise_constraint(scalar) { values("0.3"); }
+                fall_constraint(scalar) { values("0.4"); }
+            }
+            timing() { timing_type : hold_rising; related_pin : "CLK";
+                rise_constraint(scalar) { values("0.2"); }
+                fall_constraint(scalar) { values("-0.1"); }
             }
         }'''
-        self.assertEqual(cell_limits(clock + data, "CLKN", TEMPLATES, 3)["period"], 4.1)
-        self.assertEqual(cell_limits(clock + data, "D", TEMPLATES, 3)["setup"], 0.8)
-        with self.assertRaisesRegex(ValueError, "Expected falling-edge"):
-            cell_limits(data.replace("setup_falling", "setup_rising"), "D", TEMPLATES, 3)
+        self.assertEqual(cell_limits(cell, "D", TEMPLATES, 3),
+                         {"setup": 0.4, "hold": 0.2})
+        with self.assertRaisesRegex(ValueError, "Unexpected falling-edge data"):
+            cell_limits(cell.replace("hold_rising", "hold_falling"), "D", TEMPLATES, 3)
+        cell = cell.replace("_rising", "_falling").replace("CLK", "CLKN")
+        self.assertEqual(cell_limits(cell, "D_fall", TEMPLATES, 3), {
+            "setup_rise": 0.3, "setup_fall": 0.4, "hold_rise": 0.2, "hold_fall": -0.1,
+        })
+
+    def test_independent_data_and_clock_slew_ceilings(self):
+        table = '''index_1("0, 3"); index_2("0, 3"); values("0, 0", "0, 9");'''
+        self.assertEqual(constraint_bound("recovery", table, TEMPLATES, 1, 2), 2)
+        with self.assertRaisesRegex(ValueError, "does not cover the slew envelope"):
+            constraint_bound("recovery", table, TEMPLATES, 1, 4)
+
+    def test_native_clock_gate_characterizes_low_aperture_only(self):
+        clock = '''pin(CLK) {
+            clock_gate_clock_pin : true;
+            min_pulse_width_low : 1.0;
+            timing() { timing_type : min_pulse_width; related_pin : "CLK";
+                fall_constraint(scalar) { values("1.2"); }
+            }
+        }'''
+        self.assertEqual(cell_limits(clock, "CLK", TEMPLATES, 3), {"low": 1.2})
+        with self.assertRaises(ValueError):
+            cell_limits(clock.replace("clock_gate_clock_pin : true;", ""),
+                        "CLK", TEMPLATES, 3)
 
     def test_gf180_quoted_continuation_preserves_following_pin(self):
-        cell = r'''pin(CLKN) {
+        cell = r'''pin(CLK) {
             internal_power() {
                 when : "!D";
                 rise_power(pwr_tin_10) {
@@ -92,21 +136,13 @@ class ResetEnvelopeTests(unittest.TestCase):
                 }
             }
             timing() {
-                related_pin : "CLKN";
+                related_pin : "CLK";
                 timing_type : minimum_period;
                 when : "D";
-                fall_constraint(scalar) { values("1.597"); }
+                rise_constraint(scalar) { values("1.597"); }
             }
-        }
-        pin(D) {
-            timing() {
-                related_pin : "CLKN";
-                timing_type : setup_falling;
-                fall_constraint(scalar) { values("0.6"); }
-                rise_constraint(scalar) { values("0.8"); }
-            }
-        }'''
-        self.assertEqual(cell_limits(cell, "D", TEMPLATES, 3)["setup"], 0.8)
+        }''' + RESET
+        self.assertEqual(cell_limits(cell, "RN", TEMPLATES, 3)["recovery"], 0.4)
 
     def test_missing_removal_rejected_even_if_other_pin_has_it(self):
         cell = RESET + RESET.replace("RN", "SETN").replace("removal_rising", "hold_rising")

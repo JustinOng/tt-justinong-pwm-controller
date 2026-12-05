@@ -1,0 +1,11 @@
+{
+  "enable": "pll.dco.oscillator_enable",
+  "tap_0": "pll.dco.loop_start",
+  "tap_1": "pll.dco.delayed",
+  "tap_2": "pll.dco.trimmed",
+  "inv0": "pll.dco.ring_stage[0]",
+  "inv1": "pll.dco.ring_stage[1]",
+  "inv2": "pll.dco.ring_stage[2]",
+  "out_gate": "pll.dco.output_data",
+  "out": "pll.raw_clock"
+}

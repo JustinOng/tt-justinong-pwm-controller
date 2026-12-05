@@ -1,7 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 `default_nettype none
 
-module pwm_spi_slave (
+module pwm_spi_slave #(
+    // Bits above this width must be constant for the selected address.
+    parameter PAYLOAD_WIDTH = 32
+) (
     input  wire        clk,
     input  wire        rst_n,
     input  wire        sclk,
@@ -23,22 +26,29 @@ module pwm_spi_slave (
     (* async_reg = "true" *) reg cs_sync;
     reg cs_prev;
 
-    reg [31:0] data_shift;
+    reg [PAYLOAD_WIDTH-1:0] data_shift;
     reg [5:0] bit_count;
     reg read_mode;
-    reg header_done;
-    reg data_phase;
-    reg complete;
-    reg overflow;
-    reg first_read;
+    // Saturate one count past a complete frame. These phase predicates are
+    // derived from the count; separate sticky phase bits can disagree with it.
+    wire header = bit_count < 6'd8;
+    wire data_phase = !header && bit_count < 6'd40;
+    wire frame_complete = bit_count == 6'd40;
     reg shift_pending;
     reg shift_bit;
 
     wire sclk_rise = sclk_sync && !sclk_prev;
     wire sclk_fall = !sclk_sync && sclk_prev;
+    wire snapshot_read = !cs_sync && sclk_fall && read_mode && bit_count == 6'd8;
 
-    // RX and TX share storage. Keep it stable through the write-strobe cycle.
-    assign write_data = data_shift;
+    // Only mutable bits need a snapshot. Upper read bits (ID/capabilities)
+    // are address constants; reg_address stays fixed throughout the payload.
+    wire [31:0] read_snapshot;
+    assign read_snapshot[PAYLOAD_WIDTH-1:0] = data_shift;
+    if (PAYLOAD_WIDTH < 32) begin : g_static_read_bits
+        assign read_snapshot[31:PAYLOAD_WIDTH] = read_data[31:PAYLOAD_WIDTH];
+    end
+    assign write_data = {{(32-PAYLOAD_WIDTH){1'b0}}, data_shift};
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -52,11 +62,6 @@ module pwm_spi_slave (
             cs_prev <= 1'b1;
             bit_count <= 6'b0;
             read_mode <= 1'b0;
-            header_done <= 1'b0;
-            data_phase <= 1'b0;
-            complete <= 1'b0;
-            overflow <= 1'b0;
-            first_read <= 1'b0;
             shift_pending <= 1'b0;
             shift_bit <= 1'b0;
             miso <= 1'b0;
@@ -74,22 +79,14 @@ module pwm_spi_slave (
             write_strobe <= 1'b0;
             // Stage only shifting; first-read capture and MISO retain their
             // original edge latency and capture the same response word.
-            shift_pending <= !cs_sync &&
-                ((sclk_rise && data_phase && !read_mode) ||
-                 (sclk_fall && read_mode && header_done && !first_read &&
-                  (data_phase || complete) && !overflow));
-            shift_bit <= mosi_sync && !read_mode;
+            shift_pending <= !cs_sync && sclk_rise && data_phase && !read_mode;
+            shift_bit <= mosi_sync;
 
             if (cs_sync) begin
-                if (!cs_prev && complete && !overflow && !read_mode)
+                if (!cs_prev && frame_complete && !read_mode)
                     write_strobe <= 1'b1;
                 bit_count <= 6'b0;
                 read_mode <= 1'b0;
-                header_done <= 1'b0;
-                data_phase <= 1'b0;
-                complete <= 1'b0;
-                overflow <= 1'b0;
-                first_read <= 1'b0;
                 miso <= 1'b0;
             end else begin
                 if (cs_prev)
@@ -100,47 +97,35 @@ module pwm_spi_slave (
                         bit_count <= bit_count + 1'b1;
                     if (bit_count == 6'd0)
                         read_mode <= mosi_sync;
-                    if (bit_count == 6'd7) begin
-                        header_done <= 1'b1;
-                        data_phase <= 1'b1;
-                        first_read <= read_mode;
-                    end
-                    if (bit_count == 6'd39) begin
-                        data_phase <= 1'b0;
-                        complete <= 1'b1;
-                    end
-                    if (bit_count == 6'd40) begin
-                        data_phase <= 1'b0;
-                        overflow <= 1'b1;
-                    end
-                    if (!header_done)
+                    if (header)
                         reg_address <= {reg_address[5:0], mosi_sync};
                 end
 
-                if (sclk_fall && read_mode && header_done) begin
-                    if (first_read) begin
+                if (sclk_fall && read_mode && !header) begin
+                    if (snapshot_read) begin
                         miso <= read_data[31];
-                        first_read <= 1'b0;
-                    end else if ((data_phase || complete) && !overflow) begin
-                        miso <= data_shift[30];
+                    end else if (data_phase) begin
+                        // After the first data rising edge bit_count is 9:
+                        // 7 - 9 modulo 32 selects response bit 30.
+                        miso <= read_snapshot[5'd7 - bit_count[4:0]];
+                    end else begin
+                        miso <= 1'b0;
                     end
                 end
             end
         end
     end
 
-    // Every valid write overwrites all 32 bits; every read loads the response.
-    // Reset only transaction control, not this unobservable staging word.
-    // A shift completes one reference cycle after its edge; CS hold time
-    // guarantees completion before write_strobe, without delaying MISO.
-    // Follow the response through the read-header tail. Its final capture is
-    // the same falling edge as MISO[31], without SCLK on the wide word enable.
-    // An aborted read may change only this private, uncommitted staging word.
-    always @(posedge clk) begin
-        if (first_read)
-            data_shift <= read_data;
-        else if (shift_pending)
-            data_shift <= {data_shift[30:0], shift_bit};
+    // Every valid write overwrites all mutable bits. CS hold guarantees
+    // completion before write_strobe; partial transfers affect only staging.
+    // A read snapshots changing status on the same edge that presents bit 31.
+    wire data_write_clk;
+    pwm_write_gate data_gate(clk, snapshot_read || shift_pending, data_write_clk);
+    always @(posedge data_write_clk) begin
+        if (snapshot_read)
+            data_shift <= read_data[PAYLOAD_WIDTH-1:0];
+        else
+            data_shift <= {data_shift[PAYLOAD_WIDTH-2:0], shift_bit};
     end
 
 endmodule

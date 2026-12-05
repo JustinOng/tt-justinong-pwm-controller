@@ -84,7 +84,7 @@ def interpolate(axis, values, slew):
             for left, right, fraction in slew_vertices(axis, slew)]
 
 
-def constraint_bound(template, table, templates, slew):
+def constraint_bound(template, table, templates, slew, related_slew=None):
     rows = quoted_rows(table, "values")
     if template == "scalar":
         if len(rows) != 1 or len(rows[0]) != 1 or re.search(r'\bindex_\d+\b', table):
@@ -95,40 +95,47 @@ def constraint_bound(template, table, templates, slew):
     if not 1 <= len(variables) <= 2 or any(
             variable not in TEMPLATE_VARIABLES for variable in variables):
         raise ValueError(f"Unsupported constraint axes in {template}")
+    ceilings = [related_slew if related_slew is not None and
+                variable == "related_pin_transition" else slew for variable in variables]
     axes = []
-    for dimension in range(1, len(variables) + 1):
+    for dimension, ceiling in enumerate(ceilings, 1):
         (axis,) = quoted_rows(table, f"index_{dimension}")
-        if len(axis) < 2 or axis[0] < 0 or axis[-1] < slew or any(
+        if len(axis) < 2 or axis[0] < 0 or axis[-1] < ceiling or any(
                 right <= left for left, right in zip(axis, axis[1:])):
             raise ValueError("Liberty axis does not cover the slew envelope")
         axes.append(axis)
     if len(axes) == 1:
         if len(rows) != 1 or len(rows[0]) != len(axes[0]):
             raise ValueError("Malformed constraint table dimensions")
-        bounds = interpolate(axes[0], rows[0], slew)
+        bounds = interpolate(axes[0], rows[0], ceilings[0])
     else:
         if len(rows) != len(axes[0]) or any(len(row) != len(axes[1]) for row in rows):
             raise ValueError("Malformed constraint table dimensions")
         # A piecewise bilinear function reaches its extrema on vertices in
         # the closed box, including the interpolated ranges on both axes.
-        columns = zip(*(interpolate(axes[1], row, slew) for row in rows))
-        bounds = [bound for column in columns for bound in interpolate(axes[0], column, slew)]
+        columns = zip(*(interpolate(axes[1], row, ceilings[1]) for row in rows))
+        bounds = [bound for column in columns for bound in interpolate(axes[0], column, ceilings[0])]
     if not all(map(math.isfinite, bounds)):
         raise ValueError("Nonfinite extrapolated Liberty constraint")
     return max(bounds)
 
 
-def cell_limits(cell, name, templates, slew):
-    matches = [body for pin_name, body in groups(cell, "pin") if name == pin_name]
+def cell_limits(cell, name, templates, slew, related_slew=None, fall_slew=None):
+    physical_name = "D" if name == "D_fall" else name
+    matches = [body for pin_name, body in groups(cell, "pin") if physical_name == pin_name]
     if len(matches) != 1:
-        raise ValueError(f"Expected one pin({name}) group, found {len(matches)}")
+        raise ValueError(f"Expected one pin({physical_name}) group, found {len(matches)}")
     (pin,) = matches
+    gate_clock = name == "CLK" and attr(pin, "clock_gate_clock_pin") == "true"
     if name in {"CLK", "CLKN"}:
         limits = {"low": [], "high": [], "period": []}
-    elif name == "D":
-        limits = {"setup": []}
-    else:
+    elif name in {"D", "D_fall"}:
+        limits = ({"setup_rise": [], "setup_fall": [], "hold_rise": [], "hold_fall": []}
+                  if name == "D_fall" else {"setup": [], "hold": []})
+    elif name in {"RN", "SETN"}:
         limits = {"low": [], "recovery": [], "removal": []}
+    else:
+        raise ValueError(f"Unsupported clock/reset pin: {name}")
     for key, attribute in (("low", "min_pulse_width_low"),
                            ("high", "min_pulse_width_high"), ("period", "min_period")):
         value = attr(pin, attribute)
@@ -139,14 +146,19 @@ def cell_limits(cell, name, templates, slew):
     for _, arc in groups(pin, "timing"):
         kind = attr(arc, "timing_type")
         related = attr(arc, "related_pin")
-        if name == "D":
-            if kind == "setup_rising":
-                raise ValueError("Expected falling-edge phase sampler")
-            if kind != "setup_falling":
+        if name in {"D", "D_fall"}:
+            active = "falling" if name == "D_fall" else "rising"
+            related_name = "CLKN" if name == "D_fall" else "CLK"
+            if kind in {"setup_falling", "setup_rising", "hold_falling", "hold_rising"}:
+                check, edge = kind.split("_")
+                if edge != active:
+                    raise ValueError(f"Unexpected {edge}-edge data constraint on D")
+                if related != related_name:
+                    raise ValueError(f"Unsupported related data clock: {related}")
+                required = {edge: f"{check}_{edge}" if name == "D_fall" else check
+                            for edge in ("rise", "fall")}
+            else:
                 continue
-            if related != "CLKN":
-                raise ValueError(f"Unsupported related phase-sampling clock: {related}")
-            required = {"rise": "setup", "fall": "setup"}
         elif kind in {"recovery_rising", "removal_rising"} and name in {"RN", "SETN"}:
             if related != "CLK":
                 raise ValueError(f"Unsupported related clock for {name}: {related}")
@@ -157,7 +169,14 @@ def cell_limits(cell, name, templates, slew):
             if related != name:
                 raise ValueError(f"Unexpected related pulse pin for {name}: {related}")
             required = {"fall": "low"}
-            if name in {"CLK", "CLKN"}:
+            if gate_clock:
+                # GF180's native latch-based ICG characterizes CLK's low
+                # pulse only. Honor a high pulse when a library supplies it.
+                required = {edge: width for edge, width in (("fall", "low"), ("rise", "high"))
+                            if any(groups(arc, f"{edge}_constraint"))}
+                if not required:
+                    raise ValueError("Missing clock-gate pulse constraint")
+            elif name in {"CLK", "CLKN"}:
                 required["rise"] = "high"
         elif kind == "minimum_period" and name in {"CLK", "CLKN"}:
             if related != name:
@@ -167,16 +186,18 @@ def cell_limits(cell, name, templates, slew):
             continue
         for edge, key in required.items():
             (constraint,) = groups(arc, f"{edge}_constraint")
-            limits[key].append(constraint_bound(*constraint, templates, slew))
+            ceiling = fall_slew if name == "D_fall" and edge == "fall" and fall_slew is not None else slew
+            limits[key].append(constraint_bound(*constraint, templates, ceiling, related_slew))
         if kind == "minimum_period":
             other = "fall" if name == "CLK" else "rise"
             for constraint in groups(arc, f"{other}_constraint"):
-                limits["period"].append(constraint_bound(*constraint, templates, slew))
+                limits["period"].append(constraint_bound(*constraint, templates, slew, related_slew))
 
-    if not all(limits.values()):
-        raise ValueError(f"Missing {name} characterization: "
-                         + ", ".join(key for key, values in limits.items() if not values))
-    bounds = {key: max(values) for key, values in limits.items()}
+    missing = [key for key, values in limits.items()
+               if not values and (not gate_clock or key == "low")]
+    if missing:
+        raise ValueError(f"Missing {name} characterization: " + ", ".join(missing))
+    bounds = {key: max(values) for key, values in limits.items() if values}
     if any(value <= 0 for key, value in bounds.items() if key in {"low", "high", "period"}):
         raise ValueError(f"Nonpositive {name} pulse width or period")
     return bounds
@@ -186,13 +207,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lib", action="append", required=True)
     parser.add_argument("--slew", type=float, required=True)
+    parser.add_argument("--fall-slew", type=float, help="D_fall negative data transition envelope (ns)")
+    parser.add_argument("--related-slew", type=float, help="Related clock transition envelope (ns)")
     parser.add_argument("pins", nargs="+")
     args = parser.parse_args()
-    if not math.isfinite(args.slew) or args.slew <= 0:
-        parser.error("positive finite --slew required")
+    if any(not math.isfinite(value) or value <= 0
+           for value in (args.slew, args.fall_slew, args.related_slew) if value is not None):
+        parser.error("positive finite slew limits required")
     pins = {}
     for key in args.pins:
-        if not re.fullmatch(rf"{IDENTIFIER}/(?:CLK|CLKN|D|RN|SETN)", key):
+        if not re.fullmatch(rf"{IDENTIFIER}/(?:CLK|CLKN|D|D_fall|RN|SETN)", key):
             parser.error(f"unsupported physical pin: {key}")
         cell, pin = key.split("/")
         pins.setdefault(cell, set()).add(pin)
@@ -219,7 +243,8 @@ def main():
                 if key in found:
                     raise ValueError(f"Ambiguous Liberty pin: {key}")
                 try:
-                    found[key] = cell_limits(cell, pin, templates, args.slew)
+                    found[key] = cell_limits(cell, pin, templates, args.slew,
+                                             args.related_slew, args.fall_slew)
                 except ValueError as error:
                     raise ValueError(f"{path}: {key}: {error}") from error
     for key in args.pins:

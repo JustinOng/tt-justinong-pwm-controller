@@ -14,15 +14,14 @@ if {[info exists ::env(_CURRENT_SPEF_BY_CORNER)] && ![namespace exists ::ord]} {
     # Every bounded CDC and second synchronizer stage must retain real max
     # and min paths. A broad clock group or false path must not silently
     # override the physical CDC bounds or metastability-resolution intervals.
-    # Yosys retains the second-stage Gray MSB under its kept gray_pairs alias.
     foreach {launch capture count} {
         {^req_sync\[0\]$} {^req_sync\[1\]$} 1
         {^ack_sync\[0\]$} {^ack_sync\[1\]$} 1
-        {^pll[.](dco_gray_count\[[0-5]\]|dco_binary_count\[6\])$} {^pll[.]gray_sync1\[[0-6]\]$} 7
-        {^pll[.]dco[.]tune_word\[[0-3]\]$} {^pll[.]dco[.]tune_meta\[[0-3]\]$} 4
-        {^pll[.]gray_sync1\[[0-6]\]$} {^pll[.](gray_sync2\[[0-5]\]|gray_pairs\[6\])$} 7
-        {^pll[.]dco[.]tune_meta\[[0-3]\]$} {^pll[.]dco[.]tune_active\[[0-3]\]$} 4
-        {^pll[.]phase_sample\[[01]\]$} {^pll[.]phase_sync\[[01]\]$} 2
+        {^pll[.](edge_gray\[[0-5]\]|edge_binary\[6\])$} {^pll[.]gray_sync1\[[0-6]\]$} 7
+        {^pll[.]gray_sync1\[[0-6]\]$} {^pll[.]gray_sync2\[[0-6]\]$} 7
+        {^pll[.]ref_sync1$} {^pll[.]ref_sync2$} 1
+        {^pll[.]phase_good_sync1$} {^pll[.]phase_good_sync2$} 1
+        {^pll[.]raw_reset_pipe\[0\]$} {^pll[.]raw_ready$} 1
     } {
         set sources [pwm_reg_pins $launch CLK $count]
         foreach sink [pwm_reg_pins $capture D $count] {
@@ -32,6 +31,39 @@ if {[info exists ::env(_CURRENT_SPEF_BY_CORNER)] && ![namespace exists ::ord]} {
                     error "Untimed $mode synchronizer path to [get_full_name $sink]"
                 }
             }
+        }
+    }
+    # The potentially metastable first reset stage must not release unrelated
+    # raw-domain state. Buffers are allowed; only the second DFF may sample it.
+    set reset_meta [pwm_reg_pins {^pll[.]raw_reset_pipe\[0\]$} Q 1]
+    set reset_capture [pwm_reg_pins {^pll[.]raw_ready$} D 1]
+    set reset_sinks [get_fanout -flat -endpoints_only -from $reset_meta]
+    if {[llength $reset_sinks] != 1 ||
+        [get_full_name [lindex $reset_sinks 0]] ne [get_full_name $reset_capture]} {
+        error "Raw reset metastability stage has a load other than its second stage"
+    }
+    # These three integrated gates replace data feedback muxes. Each stored
+    # bit must remain a ref_clk endpoint; each E pin must retain both native
+    # latch-enable checks, not just appear on a clock fanout list.
+    set ref [get_clocks ref_clk]
+    set ref_regs [lmap p [all_registers -clock $ref -clock_pins] {get_full_name $p}]
+    foreach {gate bits} {period_gate.gate 12 duty_gate.gate 15 spi.data_gate.gate 15} {
+        set q [get_pins $gate/Q]
+        set e [get_pins $gate/E]
+        set sinks [get_fanout -flat -endpoints_only -from $q]
+        if {[llength $sinks] != $bits} {error "Wrong reference bank size at $gate"}
+        foreach p $sinks {
+            if {[get_full_name $p] ni $ref_regs} {error "Untimed reference bank clock: [get_full_name $p]"}
+        }
+        foreach mode {min max} {
+            set path [find_timing_paths -from $ref -to $e -path_delay $mode]
+            if {[llength $path] != 1 ||
+                !([sta::PathEnd_is_check $path] || [sta::PathEnd_is_gated_clock $path])} {
+                error "Missing $mode reference bank enable check: $gate"
+            }
+            set margin [get_property $path slack]
+            puts "REF_BANK $corner_name $gate $bits $mode $margin"
+            if {$margin < 0.25} {error "Reference bank enable margin below 0.25 ns: $gate $mode"}
         }
     }
     set captures [all_registers -data_pins -clock pwm_dco_clk]
@@ -98,6 +130,9 @@ if {[info exists ::env(_CURRENT_SPEF_BY_CORNER)] && ![namespace exists ::ord]} {
     puts "%OL_CREATE_REPORT pll_physical_checks.rpt"
     set proof_script [file join [file dirname [info script]] pll_physical_checks.tcl]
     set ::env(PWM_PROOF_REF_PERIOD) [get_property [get_clocks ref_clk] period]
+    set ::env(PWM_PROOF_RAW_PERIOD) [get_property [get_clocks raw_clk] period]
+    set ::env(PWM_PROOF_RAW_HIGH) $raw_high
+    set ::env(PWM_PROOF_PLL_PERIOD) [get_property [get_clocks dco_clk] period]
     if {[catch {exec [info nameofexecutable] -no_splash -exit $proof_script 2>@1} proof_output]} {
         puts $proof_output
         error "Extracted PLL physical proof failed in $corner_name"
@@ -110,7 +145,12 @@ if {[info exists ::env(_CURRENT_SPEF_BY_CORNER)] && ![namespace exists ::ord]} {
             write_metric_num "timing__pll_${name}_margin__corner:$corner_name" $margin
         }
     }
-    foreach name {gray_launch bundled_capture half_cycle clock_pulse clock_period reset_recovery reset_pulse reset_removal reset_drain tune_previous_fall tune_next_rise source_slew tune_update_spacing pfd_reset_pulse pfd_clear} {
+    foreach name {
+        gray_launch bundled_capture raw_period_max raw_high clock_pulse clock_period
+        reset_recovery reset_pulse reset_removal reset_drain source_slew startup_gate
+        ref_sampling frame_capacity interp_setup interp_hold oddr_select_deselect
+        oddr_select_data gray_guard bank_gate_setup bank_gate_hold bank_gate_pulse bank_gate_period
+    } {
         if {![dict exists $proof_metrics $name]} {error "Missing PLL physical proof: $name"}
     }
     puts "%OL_END_REPORT"

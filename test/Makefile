@@ -7,8 +7,8 @@ FST ?= -fst # Use more efficient FST format
 TOPLEVEL_LANG ?= verilog
 SRC_DIR = $(CURDIR)/../src
 PROJECT_SOURCES = project.v spi_slave.v pwm_core.v pll.v dco.v
-PWM_WIDTH ?= 16
-FRAC_WIDTH ?= 4
+PWM_WIDTH ?= 12
+FRAC_WIDTH ?= 3
 ENABLE_TICK_DIV ?= 0
 
 ifneq ($(GATES),yes)
