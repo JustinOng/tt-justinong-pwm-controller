@@ -88,6 +88,9 @@ module pwm_pll (
     reg integer_frame;
     // The preceding raw capture's low three bits, decoded at T-2.
     reg previous_low_pair, previous_high_pair;
+    // Decode the next low timer bits alongside the increment. This removes
+    // the carry/decode chain from the reference-event capture path.
+    reg timer_high_pair;
     wire quota_short = mode_x8 && phase_seen && previous_low_pair && (&timer[2:0]);
     wire quota_long = mode_x8 && phase_seen && previous_high_pair && timer[2:0] == 3'd5;
     // Once a valid in-window frame has occurred, preserve integer half-grid
@@ -101,6 +104,7 @@ module pwm_pll (
         phase_near_sample <= phase_in_window;
         integer_frame <= clear_timer ? mode_x2 :
                          timer[0] && (mode_x2 || !timer[1]) && (!mode_x8 || timer[2]);
+        timer_high_pair <= clear_timer || (&timer[2:1]) || !(|timer[2:0]);
         // Sweep in one direction outside the window: opposite corrections
         // at the far wrap can otherwise bounce forever across phase zero.
         // Two adjacent timestamp differences share their middle sample.
@@ -116,8 +120,7 @@ module pwm_pll (
         end else if (ref_event && seen_ref) begin
             previous_low_pair <= !overflow && !timer_full &&
                                  (timer[2:1] == 2'b10 || timer[2:0] == 3'd3);
-            previous_high_pair <= !overflow && !timer_full &&
-                                  ((&timer[2:0]) || timer[2:1] == 2'b00);
+            previous_high_pair <= !overflow && !timer_full && timer_high_pair;
         end
         if (clear_timer) begin
             timer <= 0;

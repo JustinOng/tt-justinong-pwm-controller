@@ -59,10 +59,10 @@ if {$pwm_extracted_spef ne ""} {
             # Cells already have detailed routes on input. Size the ECO by
             # legal site area, not the placer's extra virtual area per pin.
             # Detailed legalization and a fresh DRC-clean route are mandatory.
-            # The last stock repair changes cell drive, not the floorplan.
+            # The final stock repairs change cell drive, not the floorplan.
             # STEP_ID is shared by all repeats; STEP_DIR identifies this one.
             if {![info exists ::pwm_local_eco] &&
-                ![string match *-openroad-repairdesignpostgrt-5 [file tail $::env(STEP_DIR)]]} {
+                ![regexp -- {-openroad-repairdesignpostgrt-[5-9]$} [file tail $::env(STEP_DIR)]]} {
                 global_placement -incremental -density 0.98 -disable_pin_density_adjust -skip_io
             }
         }

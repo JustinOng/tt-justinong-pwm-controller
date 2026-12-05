@@ -3,7 +3,7 @@ project:
   title:        "PWM Controller"
   author:       "Justin Ong"
   discord:      "justinong"
-  description:  "Single-channel SPI fractional PWM controller with integrated experimental ADPLL"
+  description:  "Single-channel PWM controller with DPLL"
   language:     "Verilog"
   clock_hz:     4000000 # Maximum reference input; PLL x8 gives 32 MHz
 
