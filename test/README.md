@@ -2,7 +2,8 @@
 
 Install Icarus Verilog and `pip install -r requirements.txt`, then run `make`
 from this directory. `test.py` drives only Tiny Tapeout pins. RTL-only
-`test_pll.py` also forces the oscillator model to test stuck-low/high recovery.
+`test_pll.py` also pauses the PWM clock for CDC/startup overwrite coverage
+and forces the oscillator model to test stuck-low/high recovery.
 `results.xml` contains results; `tb.fst` contains the waveform.
 The ordinary pin tests use the supported 4 MHz reference. Monitor levels are
 sampled within each half-cycle; asynchronous reset/disable isolation is
@@ -14,12 +15,22 @@ The pin regression uses mode-0 SPI on `uio[0]` (CS_N), `uio[1]` (MOSI),
 `PLL_FORCE_BYPASS` is on `ui_in[0]`; the remaining dedicated inputs are
 ignored. Observe `PWM0`, `PLL_LOCKED`, `PLL_FAULT` and `CLK_MON` on
 `uo_out[0]` through `uo_out[3]`, respectively; `uo_out[7:4]` stay low.
-Read `COMMIT_PENDING` from SPI `STATUS[3]` (address `0x01`), not from a pin.
+`STATUS[3]` (address `0x01`) is reserved and must always read zero; the
+host never waits for a duty-transfer pending flag.
 
-RTL counter and fractional widths can be overridden:
+RTL counter and fractional widths can be overridden. Legal widths satisfy
+`PWM_WIDTH >= 1`, `FRAC_WIDTH >= 0`, and `PWM_WIDTH + FRAC_WIDTH <= 16`.
+CI runs the full PLL/interface suite at 12+3 and the interface suite at
+4+0, 1+0 and 12+4 (the 16-bit duty boundary):
 
 ```sh
-make -B PWM_WIDTH=4 FRAC_WIDTH=0
+make -B
+python -m cocotb_tools.check_results results.xml
+for profile in "4 0" "1 0" "12 4"; do
+    set -- $profile
+    make -B PWM_WIDTH="$1" FRAC_WIDTH="$2" COCOTB_TEST_MODULES=test
+    python -m cocotb_tools.check_results results.xml
+done
 ```
 
 The controller implements one channel. The default 1×1 profile uses a
@@ -28,43 +39,58 @@ hardware or divider configuration register is implemented.
 
 ### Register and sequencing contract
 
-The pin regressions use `CMD` at `0x02`, `CONFIG` at `0x03`, period shadow
-at `0x04`, dither shadow at `0x07`, and duty shadow at `0x10`. `DEVICE_ID`
-at `0x00` remains `0x50574D38`; `STATUS` remains at `0x01`. The removed
-register addresses `0x05`, `0x06` and `0x08` read zero.
+SPI is mode 0, MSB-first: an eight-bit command (`R/W` in bit 7, seven-bit
+address) followed by a 16-bit payload. A write is accepted only after exactly
+24 rising SCLK edges and CS_N release. Short, overlong and old 40-edge write
+frames must not change registers. `DEVICE_ID` at `0x00` is `0x4D39`.
+`STATUS` remains at `0x01`, `CMD` at `0x02`, `CONFIG` at `0x03`,
+`PERIOD` at `0x04`, and `DUTY` at `0x10`. Undefined addresses including
+removed `DITHER_CONFIG` at `0x07` read zero and ignore writes.
 
 CONFIG bit 0 is requested EN, bit 1 enables monitoring, and bits 3:2 select
-bypass/×2/×4/×8. A rising EN edge loads all shadows and starts at counter
-and dither phase zero. Rewriting EN=1 does not restart or apply shadows.
-Clearing EN stops, cancels any pending transfer and retains shadows. CMD
-bit 0 COMMIT applies shadows at the next running rollover without resetting
-dither phase; bit 1 CLEAR_ERRORS clears sticky diagnostics. CMD reads zero,
-and a COMMIT while stopped does not start PWM.
+bypass/×2/×4/×8. A rising EN edge loads the stopped settings and starts at
+counter and dither phase zero. Rewriting EN=1 does not restart PWM.
+PERIOD writes are accepted only with EN=0; running and startup writes are
+ignored, not deferred. DUTY writes are accepted at any time, including startup
+and an outstanding internal transfer. The newest received duty automatically
+applies at a safe rollover, without tearing, midperiod pulse changes, or
+resetting dither phase. Rapid writes may coalesce; the latest must eventually
+apply. Clearing EN stops safely and retains stored settings.
 
-Clock or monitor changes require the controller to be already stopped and
-settled, with EN=0, RUNNING=0, COMMIT_PENDING=0 and CLOCK_BUSY=0. Keep EN=0
-in that write; configure and enable separately. Clearing EN while running
-must preserve clock/monitor fields, followed by at least four reference
-cycles of settling. Unchanged clock/monitor fields are legal while running.
-During startup, CONFIG.EN reads one before STATUS.RUNNING acknowledges the
-start; keep shadows stable until COMMIT_PENDING clears and RUNNING is one.
+CMD bit 0 is CLEAR_ERRORS; all other bits are ignored and CMD reads zero.
+There is no COMMIT command or host-visible pending indication. Clock or monitor
+changes require a separate settled stopped write, with EN=0, RUNNING=0 and
+CLOCK_BUSY=0. Clearing EN while running must preserve clock/monitor fields,
+followed by at least four reference cycles of settling. Unchanged clock/monitor
+fields remain legal while running. CONFIG.EN can read one before
+STATUS.RUNNING acknowledges startup; duty writes remain legal in this window.
 
-All ones across the implemented duty width is the full-on sentinel
-(`0x00007FFF` for 12+3), independent of dither depth, even when dithering
-is disabled. Zero remains continuously low; other values are fixed-point
-pulse widths saturated at the active period. There is no separate full-duty
-mask or capability-discovery register.
+DUTY is always fixed point using every `FRAC_WIDTH` bit. All ones across the
+implemented duty width is the full-on sentinel (`0x7FFF` for default 12+3).
+Zero remains continuously low; other values are fixed-point pulse widths
+saturated at the active period. There is no configurable dither depth.
 
-Forced bypass and PLL faults clear requested EN, restore stored bypass
-and retain monitor enable and all shadows. Recovery leaves PWM stopped;
-a fresh EN rising edge restarts in bypass after CLOCK_BUSY clears.
+The pin scoreboard checks every sample of every complete PWM period against
+whole received duties and the uninterrupted dither phase. Wide profiles issue
+several back-to-back duty writes before one rollover, then demand eventual
+application of the latest value. The RTL-only clock-pause case additionally
+holds a real CDC transfer outstanding across repeated host writes, both during
+startup and after RUNNING. It verifies readback, latest-value delivery, ignored
+startup PERIOD writes, and zero reserved STATUS bits. Sticky PLL-fault tests
+prove reserved CMD bit 1 and malformed CLEAR_ERRORS frames cannot clear a fault,
+while an exact 24-edge CMD bit 0 frame does.
+
+Forced bypass and PLL faults clear requested EN, restore stored bypass and
+retain monitoring and stored settings. Recovery leaves PWM stopped; a fresh
+EN rising edge restarts in bypass after CLOCK_BUSY clears.
 
 The RTL PLL regression exercises ×2/×4/×8 at 1 MHz, 4 MHz and an off-grid
 interior reference. It checks the selected monitor's average edge count,
 cumulative phase excursion and bounded high, low and full periods, then checks
 PWM clock consumption. Separate cases cover failed startup, post-lock raw or
-selected-clock loss, a live out-of-range reference, cancellation of a pending
-transfer, and forced bypass. Illegal combined/running/busy clock or monitor
+selected-clock loss, a live out-of-range reference, automatic duty updates,
+startup/held-transfer overwrites, and forced bypass. Illegal combined,
+running, or busy clock/monitor
 changes must not release PWM isolation or replace valid configuration;
 an injected fault during a clock change must override host configuration.
 

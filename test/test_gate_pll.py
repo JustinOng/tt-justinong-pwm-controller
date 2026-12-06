@@ -30,7 +30,7 @@ async def gate_pll_acquires_and_pwm_bypasses(dut, exponent):
     # Monitor forwarding is enabled after acquisition; verify the measured
     # oscillator ratio, not merely the lock bit or internal implementation.
     await assert_clock_ratio(dut, exponent=exponent, ref_period_ns=ref_period_ns)
-    await dev.configure((32, 0, 16 << dev.frac))
+    await dev.configure((32, 16 << dev.frac))
     await dev.start()
     pll_pwm_edges = await rising_edges_for(
         dut.uo_out, ref_period_ns * 128, mask=PWM0
@@ -41,7 +41,7 @@ async def gate_pll_acquires_and_pwm_bypasses(dut, exponent):
     )
 
     # Hardware bypass is legal while running. It must isolate PWM and switch
-    # to the reference without requiring a host STOP or discarding shadows.
+    # to the reference without requiring a host STOP or discarding settings.
     dev.force_bypass(True)
     await cycles(8)
     assert not int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT)
@@ -76,7 +76,7 @@ async def gate_pll_rejects_out_of_range_reference(dut):
     assert int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT) == PLL_FAULT
     assert await dev.read(3) == 2
 
-    await dev.configure((32, 0, 16 << dev.frac))
+    await dev.configure((32, 16 << dev.frac))
     await dev.start()
     bypass_edges = await rising_edges_for(
         dut.uo_out, ref_period_ns * 128, mask=PWM0

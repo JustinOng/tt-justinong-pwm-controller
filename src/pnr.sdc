@@ -6,6 +6,13 @@ if {[info exists ::env(STEP_ID)] && $::env(STEP_ID) eq "OpenROAD.CTS"} {
 }
 source [file join [file dirname [info script]] clocks.sdc]
 if {[info exists pwm_implementation_mode]} {unset pwm_implementation_mode}
+# The variable-shift bank crosses two raw-clock branches. Preserve drive
+# on its worst loaded launch instead of growing the entire timer bank.
+if {[info exists ::env(STEP_ID)] &&
+    [regexp {^OpenROAD[.](GlobalPlacement|ResizerTimingPost(CTS|GRT)|RepairDesignPostGRT)$} $::env(STEP_ID)]} {
+    set launch [get_cells -of_objects [pwm_reg_pins {^pll[.]frame_length\[5\]$} CLK 1]]
+    replace_cell $launch [sta::find_liberty_cell gf180mcu_fd_sc_mcu7t5v0__dffq_4]
+}
 if {[info exists ::env(STEP_ID)] && $::env(STEP_ID) eq "OpenROAD.GlobalPlacement"} {
     # Keep critical raw-register feedback local in the 1x1 floorplan. The
     # ring itself is site-constrained and never enters a data-path cluster.

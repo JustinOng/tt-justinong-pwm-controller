@@ -78,10 +78,13 @@ module pwm_pll (
                            (mode_x8 && phase_code[1]);
 
     reg [8:0] timer;
-    reg carry3, carry6, correction3, correction6, overflow, seen_ref;
+    reg carry3, carry4, carry5, carry6, correction3, correction6, overflow, seen_ref;
     reg clear_timer, measure_event, event_add, event_near, event_aligned;
     reg phase_lead_sample, phase_near_sample, phase_seen;
-    wire timer_full = carry6 && (&timer[8:6]);
+    // Predict the terminal decode alongside the increment. Sharing the upper
+    // increment carry chain here otherwise lengthens every frame-valid path.
+    reg timer_full;
+    reg timer_near_min;
     wire next_low_correction = timer[2:0] == 3'd5 || timer[2:0] == 3'd6;
     // Register the exact predicate one timer tick early (T-3).
     // A cleared timer decodes as aligned only in x2 mode.
@@ -114,28 +117,40 @@ module pwm_pll (
                      (phase_lead_sample || !phase_near_sample || integer_frame));
         event_near <= phase_near_sample;
         event_aligned <= aligned_integer;
-        if (!raw_ready) begin
-            previous_low_pair <= 1'b0;
-            previous_high_pair <= 1'b0;
-        end else if (ref_event && seen_ref) begin
-            previous_low_pair <= !overflow && !timer_full &&
+        // These history bits are consumed only after phase_seen. By then a
+        // complete measured reference has overwritten both, so neither reset
+        // nor seen_ref belongs in their raw-clock capture/hold path.
+        if (ref_event) begin
+            // The low-pair predicate excludes timer_full (low bits 111).
+            previous_low_pair <= !overflow &&
                                  (timer[2:1] == 2'b10 || timer[2:0] == 3'd3);
             previous_high_pair <= !overflow && !timer_full && timer_high_pair;
         end
         if (clear_timer) begin
             timer <= 0;
+            timer_full <= 0;
+            timer_near_min <= 0;
             carry3 <= 0;
+            carry4 <= 0;
+            carry5 <= 0;
             carry6 <= 0;
             correction3 <= 0;
             correction6 <= 0;
             overflow <= 0;
         end else begin
             timer[2:0] <= timer[2:0] + 1'b1;
-            timer[5:3] <= timer[5:3] + carry3;
+            timer[3] <= timer[3] ^ carry3;
+            timer[4] <= timer[4] ^ carry4;
+            timer[5] <= timer[5] ^ carry5;
             timer[8:6] <= timer[8:6] + carry6;
             // Predict each carry from the count before its increment.
             carry3 <= timer[2:0] == 3'd6;
+            carry4 <= timer[3:0] == 4'd14;
+            carry5 <= timer[4:0] == 5'd30;
             carry6 <= timer[5:0] == 6'd62;
+            timer_full <= timer == 9'd510;
+            // Current low count is 14/15 on the following edge.
+            timer_near_min <= timer[3] && next_low_correction;
             correction3 <= next_low_correction;
             correction6 <= next_low_correction && (&timer[5:3]);
             overflow <= overflow || timer_full;
@@ -147,7 +162,8 @@ module pwm_pll (
     end
 
     reg [8:0] frame_length;
-    reg program_frame, program_fits, program_near;
+    reg program_fits, program_near;
+    wire program_frame;
     (* keep = 1 *) reg phase_good_raw;
     reg [6:0] half_base;
     reg [3:0] fraction;
@@ -171,8 +187,19 @@ module pwm_pll (
             bank_request = commit_frame;
     assign bank_clock = raw_clock && bank_request;
 `endif
+`ifdef SYNTHESIS
+    // This launch drives both bank enable and tracking state. Give the
+    // early-clock bank gate a low-slew source without changing its cycle.
+    gf180mcu_fd_sc_mcu7t5v0__dffq_2 program_frame_ff (
+        .CLK(raw_clock), .D(raw_ready && measure_event), .Q(program_frame)
+    );
+`else
+    reg program_frame_value;
+    always @(posedge raw_clock)
+        program_frame_value <= raw_ready && measure_event;
+    assign program_frame = program_frame_value;
+`endif
     always @(posedge raw_clock) begin
-        program_frame <= raw_ready && measure_event;
         // At the registered event the timer holds T-1. A correction of up
         // to one tick is applied to T. For an aligned integer frame the
         // timer is odd: adding one changes the upper bits just like adding
@@ -184,7 +211,7 @@ module pwm_pll (
         // Reject T >= 512, correction overflow (510+2), and N < 16.
         program_fits <= !overflow && !timer_full &&
                         !(event_add && correction6 && (&timer[8:6])) &&
-                        ((|timer[8:4]) || (event_add && (&timer[3:1])));
+                        ((|timer[8:4]) || (event_add && timer_near_min));
         program_near <= event_near;
 
         if (!datapath_ready) begin
@@ -221,19 +248,22 @@ module pwm_pll (
     reg count_busy, remaining_upper_zero, borrow2, borrow5;
     wire no_finish;
     wire finish = !no_finish;
-    wire finish_reload;
+    wire no_reload;
+    wire finish_reload = !no_reload;
 `ifdef SYNTHESIS
     // Same terminal predicate on two independent drivers: counter reload
     // fanout must not burden the output toggle and fractional feedback.
     (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__or2_4 output_control (
         .A1(count_busy), .A2(residue_carry), .Z(no_finish)
     );
-    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__nor2_4 reload_control (
-        .A1(count_busy), .A2(residue_carry), .ZN(finish_reload)
+    // The wide counter muxes consume the busy polarity. Drive it directly,
+    // rather than adding an inverter and repair buffer after a NOR.
+    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__or2_4 reload_control (
+        .A1(count_busy), .A2(residue_carry), .Z(no_reload)
     );
 `else
     assign no_finish = count_busy || residue_carry;
-    assign finish_reload = finish;
+    assign no_reload = no_finish;
 `endif
     wire [3:0] fractional_generate = residue_low & fraction;
     wire [3:0] fractional_propagate = residue_low | fraction;
@@ -326,10 +356,10 @@ module pwm_pll (
     end
     wire clock_interpolated;
 `ifdef SYNTHESIS
-    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__clkbuf_3 oddr_word_driver (
+    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__clkbuf_8 oddr_word_driver (
         .I(raw_clock), .Z(oddr_word_clock)
     );
-    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__dffq_2 oddr_first_ff (
+    (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__dffq_1 oddr_first_ff (
         .CLK(oddr_word_clock), .D(oddr_first_next), .Q(oddr_first)
     );
     (* keep = 1 *) gf180mcu_fd_sc_mcu7t5v0__dffnq_2 oddr_high_ff (
@@ -369,18 +399,29 @@ module pwm_pll (
     assign gray_ready = raw_ready && datapath_ready;
 `endif
 
-    // Use the actual divided clock, not a raw-clock status flag, to detect
-    // missing edges. The Gray code is registered at its source.
-    (* keep = 1 *) reg [6:0] edge_binary;
-    reg [6:0] edge_gray;
-    wire [6:0] next_edge = edge_binary + 1'b1;
+    // Advance reflected Gray code directly. Parity selects bit zero on
+    // even steps and the bit above the least-significant one on odd steps.
+    // The top-bit rule closes the 128-state cycle without a binary bank.
+    (* keep = 1 *) reg [6:0] edge_gray;
+    reg edge_parity;
+    wire [6:0] gray_toggle;
+    assign gray_toggle[0] = !edge_parity;
+    assign gray_toggle[1] = edge_parity && edge_gray[0];
+    assign gray_toggle[6] = edge_parity && !(|edge_gray[4:0]);
+    genvar gray_bit;
+    generate
+        for (gray_bit = 2; gray_bit < 6; gray_bit = gray_bit + 1) begin : g_gray_toggle
+            assign gray_toggle[gray_bit] = edge_parity &&
+                edge_gray[gray_bit-1] && !(|edge_gray[gray_bit-2:0]);
+        end
+    endgenerate
     always @(posedge clk_pll or negedge gray_ready) begin
         if (!gray_ready) begin
-            edge_binary <= 0;
+            edge_parity <= 0;
             edge_gray <= 0;
         end else begin
-            edge_binary <= next_edge;
-            edge_gray <= next_edge ^ (next_edge >> 1);
+            edge_parity <= !edge_parity;
+            edge_gray <= edge_gray ^ gray_toggle;
         end
     end
     (* async_reg = "true", keep = 1 *) reg [6:0] gray_sync1, gray_sync2;

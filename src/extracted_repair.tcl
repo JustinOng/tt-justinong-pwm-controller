@@ -16,6 +16,72 @@ foreach cell $link_cells {
 }
 puts "Verified SS link models for native repair"
 
+# SS placement clocks are deliberately conservative, but cannot represent
+# the FF oscillator's shorter cycle at the same time. Inspect FF with its
+# real signoff waveform, then restore the implementation clocks before
+# native repair/legalization. Size one launch/data cell per critical path
+# per pass, allowing the next extracted result to justify further growth.
+proc pwm_size_fast_paths {} {
+    if {"max_ff_n40C_3v60" ni [lln::get_corner_names]} {
+        error "Extracted timing repair requires the FF corner"
+    }
+    set clock_file [file join $::env(DESIGN_DIR) clock_corners.tcl]
+    set raw [get_clocks raw_clk]
+    set dco [get_clocks dco_clk]
+    set raw_period_saved [get_property $raw period]
+    set raw_wave_saved [lmap edge [$raw waveform] {sta::time_sta_ui $edge}]
+    set dco_period_saved [get_property $dco period]
+    set dco_wave_saved [lmap edge [$dco waveform] {sta::time_sta_ui $edge}]
+    set replacements {}
+    try {
+        set corner_name max_ff_n40C_3v60
+        source $clock_file
+        foreach path [find_timing_paths -corner $corner_name \
+                -from [get_clocks raw_clk] -to [get_clocks raw_clk] \
+                -path_delay max -sort_by_slack -unique_paths_to_endpoint \
+                -group_path_count 10] {
+            set slack [get_property $path slack]
+            if {$slack >= 0.350} {break}
+            puts "FF_HEADROOM critical path slack $slack"
+            set data_started 0
+            foreach point [get_property $path points] {
+                set pin [get_property $point pin]
+                set cells [get_cells -of_objects $pin]
+                if {[llength $cells] != 1} {continue}
+                set cell [lindex $cells 0]
+                set master [file tail [get_full_name [get_lib_cells -of_objects $cell]]]
+                if {[regexp {__(s?dff)} $master]} {
+                    if {[file tail [get_full_name $pin]] ne "Q"} {continue}
+                    set data_started 1
+                }
+                set name [get_full_name $cell]
+                if {!$data_started || [dict exists $replacements $name] ||
+                    [regexp -- $::env(RSZ_DONT_TOUCH_RX) $name]} {continue}
+                if {![regexp {^(.*)_([123])$} $master -> family strength]} {continue}
+                set next_strength [expr {$strength == 1 ? 2 : 4}]
+                set next [sta::find_liberty_cell ${family}_${next_strength}]
+                if {$next ne "NULL"} {
+                    dict set replacements $name $next
+                    break
+                }
+            }
+        }
+    } finally {
+        create_clock -name raw_clk -period $raw_period_saved -waveform $raw_wave_saved \
+            [get_pins pll.dco.clock_driver/Z]
+        create_clock -name dco_clk -period $dco_period_saved -waveform $dco_wave_saved \
+            [pwm_pll_root]
+        set_clock_transition 3.000 [get_clocks {raw_clk dco_clk pwm_dco_clk}]
+        set_clock_uncertainty 0.250 [get_clocks {raw_clk dco_clk}]
+        set_propagated_clock [all_clocks]
+        pwm_apply_cdc_bounds
+    }
+    dict for {name master} $replacements {
+        puts "FF_HEADROOM sizing $name to [get_full_name $master]"
+        replace_cell [get_cells $name] $master
+    }
+}
+
 global pwm_extracted_spef
 set pwm_extracted_spef [exec python3 -c {
 import fnmatch, json, sys
@@ -51,19 +117,31 @@ if {$pwm_extracted_spef ne ""} {
         # LibreLane does not export the electrical step's margin to this step.
         set ::env(GRT_DESIGN_REPAIR_MAX_SLEW_PCT) 10
     }
-    if {$::env(STEP_ID) eq "OpenROAD.RepairDesignPostGRT"} {
+    if {$::env(STEP_ID) in {"OpenROAD.RepairDesignPostGRT" "OpenROAD.ResizerTimingPostGRT"}} {
         proc pwm_finish_extracted_repair {command op} {
             trace remove execution detailed_placement enter pwm_finish_extracted_repair
-            repair_design -slew_margin $::env(GRT_DESIGN_REPAIR_MAX_SLEW_PCT) -cap_margin 5 -verbose
+            # Final electrical-only passes settle loads without further
+            # setup-driven resizing of their upstream logic.
+            if {![regexp -- {-openroad-repairdesignpostgrt-(9|10)$} [file tail $::env(STEP_DIR)]]} {
+                pwm_size_fast_paths
+            }
+            if {$::env(STEP_ID) eq "OpenROAD.RepairDesignPostGRT"} {
+                repair_design -slew_margin $::env(GRT_DESIGN_REPAIR_MAX_SLEW_PCT) -cap_margin 5 -verbose
+                # Late cell movement can consume the earlier I/O hold reserve.
+                # Repair it on the extracted state before the final local routes.
+                if {[regexp -- {-openroad-repairdesignpostgrt-([6-9]|10)$} [file tail $::env(STEP_DIR)]]} {
+                    repair_timing -hold -hold_margin 0.100 -setup_margin 0.300 \
+                        -max_buffer_percent 50 -verbose
+                }
+            }
             puts "Before ECO legalization: setup [sta::worst_slack -max], slew violations [sta::max_slew_violation_count]"
-            # Cells already have detailed routes on input. Size the ECO by
-            # legal site area, not the placer's extra virtual area per pin.
-            # Detailed legalization and a fresh DRC-clean route are mandatory.
-            # The final stock repairs change cell drive, not the floorplan.
-            # STEP_ID is shared by all repeats; STEP_DIR identifies this one.
-            if {![info exists ::pwm_local_eco] &&
-                ![regexp -- {-openroad-repairdesignpostgrt-[5-9]$} [file tail $::env(STEP_DIR)]]} {
-                global_placement -incremental -density 0.98 -disable_pin_density_adjust -skip_io
+            # Both electrical and timing repair can widen cells beyond local
+            # legalization capacity. Spread early ECOs by legal site area,
+            # then preserve late placement so extracted RC repair converges.
+            # Detailed legalization and fresh routing remain mandatory.
+            if {![regexp -- {-openroad-repairdesignpostgrt-(9|10)$} [file tail $::env(STEP_DIR)]]} {
+                global_placement -incremental -density 0.98 -overflow 0.01 \
+                    -disable_pin_density_adjust -skip_io
             }
         }
         trace add execution detailed_placement enter pwm_finish_extracted_repair

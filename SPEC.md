@@ -2,7 +2,7 @@
 
 ## Design Specification
 
-**Revision:** 0.6  
+**Revision:** 0.7  
 **Process:** GlobalFoundries GF180MCU  
 **Platform:** Tiny Tapeout  
 **Tile allocation:** 1×1  
@@ -13,12 +13,12 @@
 
 The controller implements one PWM channel. The 1×1 profile uses
 `PWM_WIDTH=12` and `FRAC_WIDTH=3`, with one PWM tick per selected-clock cycle.
-The wider 16+4 profile remains a parameterization, not the tapeout configuration.
+The implemented integer and fractional widths must total at most 16 bits.
 
 The reciprocal PLL targets a continuous **1–4 MHz** reference with a 50% duty
 cycle and ×2/×4/×8 multiplication. Maximum **average** selected frequency is
 32 MHz; fractional division means 31.25 ns is not an instantaneous minimum.
-Reference bypass is limited to 4 MHz. See README for qualification status.
+Reference bypass is limited to 4 MHz. Qualification requirements remain in Sections 12 and 22.
 
 ---
 
@@ -37,8 +37,8 @@ The principal design objectives are:
 - Low visible flicker and temporal brightness variation.
 - One configurable PWM output.
 - A single shared global PWM counter.
-- Double-buffered duty-cycle registers.
-- Atomic configuration updates at PWM period boundaries.
+- Automatically applied, period-boundary duty updates.
+- Stopped-only period configuration.
 - Fractional PWM using evenly distributed temporal dithering.
 - SPI-configurable clock multiplication.
 - Reliable operation when the PLL is bypassed or non-functional.
@@ -56,7 +56,7 @@ The design shall prioritise usable optical brightness resolution over nominal nu
 | PWM channels | 1 |
 | Physical counter width | 12 bits in the 1×1 PLL profile |
 | Fractional duty width | 3 bits in the 1×1 PLL profile |
-| Combined duty register | 15 implemented bits, fixed 32-bit SPI transfer |
+| Combined duty register | 15 implemented bits, fixed 16-bit SPI payload |
 | PWM frequency | 2–4 kHz application target |
 | PWM alignment | Edge-aligned |
 | PWM polarity | Active high |
@@ -65,10 +65,10 @@ The design shall prioritise usable optical brightness resolution over nominal nu
 | PWM clock frequency | Up to 32 MHz average after PLL |
 | PLL multiplier | ×1 bypass, ×2, ×4, ×8 |
 | Dithering | Bit-reversed temporal |
-| Dithering depth | SPI configurable |
+| Dithering depth | Fixed at synthesis-time `FRAC_WIDTH` |
 | Minimum pulse width | One selected-clock cycle in the default profile |
 | SPI protocol | Mode 0 |
-| SPI register width | 32 bits |
+| SPI register width | 16 bits |
 | Gamma correction | External host |
 | Hardware PLL bypass | Required |
 | PLL fault recovery | Required |
@@ -131,9 +131,9 @@ PLL_FORCE_BYPASS->| Clock Manager |
  SPI CS_N ----+          |
  SPI MISO <---+          |
                          v
-                  Shadow Registers
+                  Requested Registers
                          |
-                  Atomic Commit CDC
+                  Held Transfer CDC
                          |
                          v
                   Active Registers
@@ -174,8 +174,6 @@ The SPI controller shall remain operational independently of the PLL.
 | `uo_out[3]` | `CLK_MON` | Selected PWM clock monitor |
 | `uo_out[7:4]` | Unused | Always zero |
 
-`COMMIT_PENDING` has no dedicated pin; the host shall read it from SPI `STATUS[3]`.
-
 ## 4.4 Bidirectional pins
 
 | Pin | Direction | Signal |
@@ -209,13 +207,13 @@ parameter FRAC_WIDTH = 3;
 
 The integrated experimental PLL is always present and reports maximum multiplier exponent three, supporting ×2/×4/×8.
 
-The combined integer and fractional duty-cycle width shall not exceed the 32-bit SPI register width.
+The combined integer and fractional duty-cycle width shall not exceed the 16-bit SPI register width.
 
 The implementation shall support reduced counter and fractional widths without changing the external SPI protocol.
 
-Legal synthesis parameters shall be `1 <= PWM_WIDTH <= 32`, `0 <= FRAC_WIDTH <= 8`, and `PWM_WIDTH + FRAC_WIDTH <= 32`. Physical fit and timing closure shall be verified for the selected widths. Production acceptance requires the minimum widths in Section 23.
+Legal synthesis parameters shall be `1 <= PWM_WIDTH <= 16`, `0 <= FRAC_WIDTH`, and `PWM_WIDTH + FRAC_WIDTH <= 16`. Physical fit and timing closure shall be verified for the selected widths. Production acceptance requires the minimum widths in Section 23.
 
-With `FRAC_WIDTH=0`, the dither counter and fractional logic shall be omitted and only depth zero shall be used. The period reset value shall be `min(255, 2^PWM_WIDTH - 1)`. The single channel has one shadow and one active duty register.
+With `FRAC_WIDTH=0`, the dither counter and fractional logic shall be omitted and PWM shall use integer pulse widths only. Otherwise, all `FRAC_WIDTH` bits shall always participate in dithering. The period reset value shall be `min(255, 2^PWM_WIDTH - 1)`.
 
 ## 5.2 Global counter
 
@@ -253,36 +251,36 @@ The global counter shall be the only full-width incrementing counter in the PWM 
 
 ## 5.3 Programmable period
 
-The global PWM period shall be double-buffered.
+The global PWM period shall be configured only while PWM is stopped.
 
 ```verilog
-reg [PWM_WIDTH-1:0] period_shadow;
+reg [PWM_WIDTH-1:0] period_requested;
 reg [PWM_WIDTH-1:0] period_active;
 ```
 
-The active period shall only change at a global counter rollover or when starting PWM generation from the stopped state.
+An accepted stopped-state `PERIOD` write shall set the requested terminal value. Writes during startup or running shall be ignored. The requested period shall be loaded into the active register when starting PWM and shall remain unchanged throughout that run.
 
-All implemented channels shall share the same PWM frequency.
+One PWM frequency shall apply to the channel.
 
 # 6. Channel architecture
 
 ## 6.1 Channel registers
 
-Each channel shall contain an active and shadow duty-cycle register.
+The channel shall contain a requested and an active duty-cycle register.
 
 ```verilog
-reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_shadow;
+reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_requested;
 
 reg [PWM_WIDTH+FRAC_WIDTH-1:0] duty_active;
 ```
 
-The shadow register shall contain the next requested brightness value.
+The requested register shall contain the latest SPI brightness value, including writes made during startup or an internal transfer.
 
 The active register shall contain the brightness value currently being generated.
 
-SPI transactions shall modify the shadow registers only.
+Hardware shall transfer requested duty through a held-data handshake without requiring the host to keep it stable. While running, the latest safely received duty shall automatically become active at a PWM rollover. A write shall not alter the current period, restart PWM or reset dither phase. Intermediate requests may be coalesced; after writes cease, the latest request shall eventually be applied.
 
-All active registers shall be copied from the shadow registers simultaneously when `CONFIG.EN` rises to start PWM, or at the next global counter rollover following a `COMMIT` request while running.
+On a rising edge of `CONFIG.EN`, the stopped-state period and duty shall be loaded for startup at counter and dither phase zero. Duty writes during startup shall remain accepted and shall automatically follow through the same update path.
 
 Independent incrementing counters for each channel shall not be implemented.
 
@@ -293,11 +291,11 @@ The duty-cycle registers shall use an unsigned fixed-point representation.
 For the 12+3 physical-build configuration:
 
 ```text
- 31             15 14                    3 2          0
-+-----------------+-----------------------+------------+
-| Reserved        | Integer pulse width   | Fractional |
-| 17 bits         | 12 bits               | 3 bits     |
-+-----------------+-----------------------+------------+
+ 15 14                    3 2          0
++--+-----------------------+------------+
+|R | Integer pulse width   | Fractional |
+|1 | 12 bits               | 3 bits     |
++--+-----------------------+------------+
 ```
 
 The register value represents a pulse width in PWM ticks.
@@ -316,19 +314,19 @@ For three fractional bits, the smallest programmable increment is \(1/8\) of a P
 
 | Register value | Requested average pulse width |
 |---|---:|
-| `0x00000000` | 0 ticks |
-| `0x00000001` | 0.125 ticks |
-| `0x00000002` | 0.25 ticks |
-| `0x00000004` | 0.5 ticks |
-| `0x00000008` | 1 tick |
-| `0x0000000C` | 1.5 ticks |
-| `0x00000010` | 2 ticks |
-| `0x00000012` | 2.25 ticks |
-| `0x00000080` | 16 ticks |
+| `0x0000` | 0 ticks |
+| `0x0001` | 0.125 ticks |
+| `0x0002` | 0.25 ticks |
+| `0x0004` | 0.5 ticks |
+| `0x0008` | 1 tick |
+| `0x000C` | 1.5 ticks |
+| `0x0010` | 2 ticks |
+| `0x0012` | 2.25 ticks |
+| `0x0080` | 16 ticks |
 
-The all-ones value across the implemented `PWM_WIDTH + FRAC_WIDTH` bits is reserved as the full-on sentinel rather than interpreted as a fixed-point pulse width. In the 12+3 profile it is `0x00007FFF`; see Section 8.4.
+The all-ones value across the implemented `PWM_WIDTH + FRAC_WIDTH` bits is reserved as the full-on sentinel rather than interpreted as a fixed-point pulse width. In the 12+3 profile it is `0x7FFF`; see Section 8.4.
 
-The fixed-point representation shall remain unchanged when dithering is disabled or reduced.
+The binary point is fixed at `FRAC_WIDTH`; there is no runtime dither-depth setting.
 
 Unused upper bits shall read as zero and shall be ignored on writes.
 
@@ -374,30 +372,28 @@ The dither counter shall increment once per global PWM period.
 
 It shall not increment on every PWM clock cycle.
 
-For four fractional bits, the counter shall repeat every 16 PWM periods.
+For the default three fractional bits, the counter shall repeat every eight PWM periods.
 
 Bit reversal shall be implemented using wiring rather than a fractional accumulator.
 
 ## 7.3 Bit-reversed temporal distribution
 
-The dither threshold shall be generated by reversing the active bits of the global dither counter.
+The dither threshold shall be generated by reversing all `FRAC_WIDTH` bits of the global dither counter.
 
-For four fractional bits:
+For the default three fractional bits:
 
 ```verilog
 assign dither_threshold = {
     dither_counter[0],
     dither_counter[1],
-    dither_counter[2],
-    dither_counter[3]
+    dither_counter[2]
 };
 ```
 
 The resulting threshold sequence shall be:
 
 ```text
-0, 8, 4, 12, 2, 10, 6, 14,
-1, 9, 5, 13, 3, 11, 7, 15
+0, 4, 2, 6, 1, 5, 3, 7
 ```
 
 For channel `i`:
@@ -419,63 +415,33 @@ The purpose of bit reversal is to distribute extra pulses across time rather tha
 
 ## 7.4 Low-brightness pulse distribution
 
-For the four-bit dither configuration, the following pulse patterns shall be generated over one complete dither sequence, starting at phase zero.
+For the default three fractional bits, the following pulse patterns shall be generated over one complete dither sequence, starting at phase zero.
 
 ```text
 Requested
 pulse width      Successive PWM periods
 
-0/16 ticks       0000000000000000
-1/16 ticks       1000000000000000
-2/16 ticks       1000000010000000
-4/16 ticks       1000100010001000
-8/16 ticks       1010101010101010
-12/16 ticks      1110111011101110
-16/16 ticks      1111111111111111
+0/8 ticks        00000000
+1/8 ticks        10000000
+2/8 ticks        10001000
+4/8 ticks        10101010
+6/8 ticks        11101110
+8/8 ticks        11111111
 ```
 
 A `1` represents one physical PWM tick of high output.
 
 A `0` represents an entirely omitted pulse.
 
-For constant duty-cycle settings other than the all-ones full-on sentinel, the average pulse width over one complete dither sequence shall exactly match the quantised requested fixed-point duty value, except where saturated at full duty.
+For constant duty-cycle settings other than the all-ones full-on sentinel, the average pulse width over one complete dither sequence shall exactly match the requested fixed-point duty value, except where saturated at full duty.
 
-## 7.5 Configurable dithering depth
+## 7.5 Fixed fractional width
 
-The number of enabled fractional bits shall be configurable through SPI.
-
-| Depth | Fractional subdivisions | Dither sequence |
-|---:|---:|---:|
-| 0 | 1 | Disabled |
-| 1 | 2 | 2 periods |
-| 2 | 4 | 4 periods |
-| 3 | 8 | 8 periods |
-| 4 | 16 | 16 periods |
-| 5 | 32 | Optional |
-| 6 | 64 | Optional |
-| 7 | 128 | Optional |
-| 8 | 256 | Optional |
-
-When fewer fractional bits are enabled than are physically implemented, the most significant fractional bits shall be used.
-
-For example, reducing a four-bit implementation to two enabled fractional bits shall quantise the fractional portion to:
-
-```text
-0.00
-0.25
-0.50
-0.75
-```
-
-Unused fractional bits shall be truncated.
-
-For an enabled depth of \(d\), the dither threshold shall be generated by reversing the lowest \(d\) bits of the shared dither counter.
-
-A depth of zero shall disable all fractional extensions.
+Every implemented fractional bit shall always be used. A build with `FRAC_WIDTH=F` shall have `2^F` fractional subdivisions and a dither sequence of `2^F` periods. No SPI register shall enable, disable or truncate fractional bits. Integer-only PWM shall be selected only by synthesizing `FRAC_WIDTH=0`.
 
 ## 7.6 Dither phase continuity
 
-The global dither counter shall not be reset when new duty-cycle values are committed.
+The global dither counter shall not be reset when new duty-cycle values are applied.
 
 Maintaining dither phase continuity is important during brightness fades and animations.
 
@@ -486,8 +452,6 @@ The dither counter shall reset upon:
 - System reset or project disable.
 - A falling or rising edge of `CONFIG.EN`.
 - Any clock-source transition or clock fault recovery.
-
-When the dithering depth changes, the new configuration shall take effect on the next enable rising edge or committed PWM boundary.
 
 ## 7.7 Optional channel phase offsets
 
@@ -550,43 +514,25 @@ A duty register of zero shall produce continuously low output.
 
 Zero brightness shall not generate periodic leakage pulses or residual dither pulses.
 
-The all-ones implemented duty value, `(1 << (PWM_WIDTH + FRAC_WIDTH)) - 1`, shall request continuously high output while PWM is running. It shall be recognized before dither truncation and shall work independently of dither depth, including depth zero and `FRAC_WIDTH=0`. Upper unused SPI bits shall remain ignored; only implemented duty bits determine the sentinel.
+The all-ones implemented duty value, `(1 << (PWM_WIDTH + FRAC_WIDTH)) - 1`, shall request continuously high output while PWM is running. It shall be recognized before fractional comparison and shall also work with `FRAC_WIDTH=0`. Upper unused SPI bits shall remain ignored; only implemented duty bits determine the sentinel.
 
 No separate full-duty register or override mask shall be implemented.
 
 Adjacent full-duty PWM periods shall not contain low-going glitches at rollover.
 
-# 9. Atomic configuration updates
+# 9. Automatic duty updates
 
-The controller shall support simultaneous updates across all implemented channels.
+The host shall write `DUTY` directly whenever a new brightness is desired. No explicit apply action or host-visible pending state shall exist.
 
-The following configuration shall be double-buffered:
+The reference domain shall retain the latest requested duty separately from the held transfer payload. That payload shall remain stable while its internal request/acknowledgement handshake is outstanding. Further SPI writes shall replace the latest request without modifying the outstanding payload or requiring a host wait.
 
-- One duty-cycle value per implemented channel.
-- Global PWM period.
-- Dithering depth.
+While running, the PWM domain shall apply the latest safely received duty at a global counter rollover. If multiple values arrive before application, only the latest need be used. If a write arrives too late for a boundary, it shall take effect at a later boundary after safe transfer. The previous period shall complete with its original duty, and the first period using a new duty shall calculate its output from that new value without an additional period of delay.
 
-The SPI master shall write the desired values into the shadow register bank before a rising edge of `CONFIG.EN` or a `COMMIT` action. Shadow writes alone shall not change active configuration.
+After writes cease, the latest requested duty shall eventually become active while PWM remains enabled and the selected clock operates. Hardware shall initiate any necessary subsequent transfer automatically.
 
-For a running update, the sequence shall be:
+Duty updates shall preserve dither phase. They shall not change the active period. `PERIOD` shall be writable only while stopped and shall be loaded at the next enable rising edge.
 
-1. Host writes shadow configuration.
-2. Host writes `CMD.COMMIT=1`.
-3. Host stops writing shadow registers until the transfer completes.
-4. Commit request crosses into the PWM clock domain.
-5. PWM subsystem waits for the next global counter rollover.
-6. All active registers are updated simultaneously.
-7. PWM output logic uses the new configuration for the upcoming period.
-8. Commit acknowledgement crosses back into the reference clock domain.
-9. `COMMIT_PENDING` clears. After observing this in SPI `STATUS[3]`, the host may write the shadow registers again.
-
-The previous PWM period shall complete using its original configuration.
-
-The implementation shall ensure that the first PWM period following a commit uses the new duty values, rather than introducing a one-period delay due to registered signal assignment ordering.
-
-The dither phase shall continue uninterrupted for `COMMIT`.
-
-Only one transfer shall be outstanding. A rising edge of `CONFIG.EN` shall reuse this bundled-data request/acknowledgement mechanism, loading all shadow configuration while stopped rather than waiting for rollover, and starting at counter and dither phase zero. No second snapshot bank, transfer queue or hardware shadow-write lock is required; the host sequencing requirements in Section 14 shall keep the source data stable.
+Startup shall use a held-data transfer of the stopped-state period and duty, initialize the counters to zero and acknowledge running status. Writes to `DUTY` during startup shall remain legal and shall be retained for automatic delivery; they shall not corrupt the startup payload. Stop, hardware bypass, clock changes and fault recovery shall cancel internal transfers using the held-reset procedure in Section 14.3.
 
 # 10. Flicker and effective brightness resolution
 
@@ -594,13 +540,13 @@ Only one transfer shall be outstanding. A rising edge of `CONFIG.EN` shall reuse
 
 Increasing fractional resolution reduces the pulse repetition frequency at the lowest nonzero brightness.
 
-For an enabled fractional depth of \(d\):
+For a build with fractional width \(F = FRAC\_WIDTH\):
 
 \[
-f_{MIN\_PULSE} = \frac{f_{PWM}}{2^d}
+f_{MIN\_PULSE} = \frac{f_{PWM}}{2^F}
 \]
 
-The following table illustrates this relationship.
+The following table illustrates this relationship across synthesis-time fractional widths; these are not runtime settings.
 
 | Dither bits | At 1 kHz PWM | At 2 kHz PWM | At 4 kHz PWM | At 8 kHz PWM |
 |---:|---:|---:|---:|---:|
@@ -617,38 +563,38 @@ The recommended initial operating point shall be:
 
 ```text
 PWM frequency:      4 kHz
-Fractional depth:  4 bits
-Minimum pulse rate: 250 Hz
+Fractional width:   3 bits
+Minimum pulse rate: 500 Hz
 ```
 
-For applications sensitive to motion artefacts, the host should configure a higher minimum pulse repetition frequency.
+For applications sensitive to motion artefacts, the host should select a clock and period yielding a higher minimum pulse repetition frequency.
 
-A target of 250 Hz is an initial engineering target, not a guarantee of imperceptible flicker.
+A target of at least 250 Hz is an initial engineering target, not a guarantee of imperceptible flicker.
 
 ## 10.2 Effective resolution
 
 The number of averaged brightness intervals shall be:
 
 \[
-N = P \times 2^d
+N = P \times 2^F
 \]
 
 The effective time-averaged duty-cycle resolution is:
 
 \[
-R_{effective} = \log_2(P) + d
+R_{effective} = \log_2(P) + F
 \]
 
-The actual effective resolution depends on the configured PWM frequency, counter clock and dithering depth.
+The actual effective resolution depends on the configured PWM frequency, counter clock and synthesis-time fractional width.
 
-For a 4 kHz PWM frequency with four fractional bits in a wider 16+4 parameterization:
+For an 8 kHz PWM frequency with the default three fractional bits:
 
 | PWM clock | Ticks per period | Averaged intervals | Effective resolution |
 |---:|---:|---:|---:|
-| 4 MHz | 1,000 | 16,000 | 13.97 bits |
-| 8 MHz | 2,000 | 32,000 | 14.97 bits |
-| 16 MHz | 4,000 | 64,000 | 15.97 bits |
-| 32 MHz | 8,000 | 128,000 | 16.97 bits |
+| 4 MHz | 500 | 4,000 | 11.97 bits |
+| 8 MHz | 1,000 | 8,000 | 12.97 bits |
+| 16 MHz | 2,000 | 16,000 | 13.97 bits |
+| 32 MHz | 4,000 | 32,000 | 14.97 bits |
 
 These values describe electrical time-averaged resolution and do not guarantee equivalent optical resolution.
 
@@ -792,7 +738,7 @@ The `PLL_FORCE_BYPASS` input shall override all SPI clock configuration.
 
 When asserted, the clock manager shall disconnect the PLL and select the external reference clock using a safe switching sequence.
 
-Assertion shall forcibly stop PWM even when it is running or a transfer/acquisition is pending. It shall use the PWM reset and transfer-cancellation procedure in Section 14.3, preserve the shadow configuration, clear `CONFIG.EN`, assert `CLOCK_BUSY` during recovery and leave PWM stopped afterward. Hardware bypass alone shall not set `PLL_FAULT`; an independently detected PLL failure shall. The host shall wait for `CLOCK_BUSY=0` before setting `CONFIG.EN` again.
+Assertion shall forcibly stop PWM even when it is running or an internal transfer/acquisition is pending. It shall use the PWM reset and transfer-cancellation procedure in Section 14.3, preserve the requested configuration, clear `CONFIG.EN`, assert `CLOCK_BUSY` during recovery and leave PWM stopped afterward. Hardware bypass alone shall not set `PLL_FAULT`; an independently detected PLL failure shall. The host shall wait for `CLOCK_BUSY=0` before setting `CONFIG.EN` again.
 
 The PLL shall be disabled after it has been isolated.
 
@@ -827,7 +773,7 @@ Upon PLL failure:
 
 1. All PWM outputs shall be forced low.
 2. PWM-domain reset shall be asserted.
-3. Any outstanding configuration commit shall be cancelled.
+3. Any outstanding configuration transfer shall be cancelled.
 4. The PLL shall be isolated.
 5. The external reference clock shall be selected.
 6. The PWM-domain reset shall remain asserted until the next legal rising edge of `CONFIG.EN`, which shall release it synchronously to the selected reference clock.
@@ -838,7 +784,7 @@ Recovery shall not require a clock edge or acknowledgement from the failed PLL.
 
 ## 12.8 Clock switching
 
-Clock-source transitions shall only occur while PWM generation is stopped, including a forced stop due to hardware bypass or a fault. Every transition shall preserve shadow configuration, reset the PWM domain and transfer handshake, and leave PWM stopped until a new rising edge of `CONFIG.EN`.
+Clock-source transitions shall only occur while PWM generation is stopped, including a forced stop due to hardware bypass or a fault. Every transition shall preserve requested configuration, reset the PWM domain and transfer handshake, and leave PWM stopped until a new rising edge of `CONFIG.EN`.
 
 The switching mechanism shall tolerate a failed clock held at either logic level.
 
@@ -860,8 +806,8 @@ CPOL:            0
 CPHA:            0
 Bit order:       MSB first
 Chip select:     Active low
-Register width:  32 bits
-Transaction:     40 bits
+Register width:  16 bits
+Transaction:     24 bits
 ```
 
 MOSI shall be sampled on rising SCLK edges.
@@ -883,10 +829,10 @@ Chip-select setup before the first rising SCLK edge, hold after the final fallin
 ## 13.2 Transaction format
 
 ```text
- Bit 39      Bits 38:32         Bits 31:0
+ Bit 23      Bits 22:16         Bits 15:0
 +-------+-----------------+------------------+
 | R/W   | Register Addr   | Register Data    |
-| 1 bit | 7 bits          | 32 bits          |
+| 1 bit | 7 bits          | 16 bits          |
 +-------+-----------------+------------------+
 ```
 
@@ -894,36 +840,34 @@ Chip-select setup before the first rising SCLK edge, hold after the final fallin
 
 `R/W = 1` shall indicate a read.
 
-A valid write shall take effect following reception of exactly 40 bits and chip-select deassertion.
+A valid write shall take effect following reception of exactly 24 rising SCLK edges and chip-select deassertion.
 
 Incomplete or overlong write transactions shall be discarded.
 
-Read data shall be captured after decoding the command header and returned during the 32-bit data portion.
+Read data shall be captured after decoding the command header and returned during the 16-bit data portion.
 
 # 14. SPI register map
 
 | Address | Register | Access | Reset value |
 |---|---|---|---|
-| `0x00` | `DEVICE_ID` | RO | `0x50574D38` |
+| `0x00` | `DEVICE_ID` | RO | `0x4D39` |
 | `0x01` | `STATUS` | RO | Dynamic |
 | `0x02` | `CMD` | WO | Reads zero |
-| `0x03` | `CONFIG` | RW | `0x00000000` |
-| `0x04` | `PERIOD_SHADOW` | RW | `min(255, 2^PWM_WIDTH - 1)` |
-| `0x05–0x06` | Reserved | — | Zero |
-| `0x07` | `DITHER_CONFIG_SHADOW` | RW | `0x00000000` |
-| `0x08–0x0F` | Reserved | — | Zero |
-| `0x10` | `DUTY_SHADOW_0` | RW | Zero |
-| `0x11–0x17` | Reserved | — | Zero |
+| `0x03` | `CONFIG` | RW | `0x0000` |
+| `0x04` | `PERIOD` | RW, stopped only | `min(255, 2^PWM_WIDTH - 1)` |
+| `0x05–0x0F` | Reserved | — | Zero |
+| `0x10` | `DUTY` | RW | Zero |
+| `0x11–0x7F` | Reserved | — | Zero |
 
-Only duty address `0x10` is implemented. Addresses `0x11–0x17` read zero and ignore writes. The host shall know the fabricated widths from its build profile; there is no capability-discovery register. `DEVICE_ID` remains `0x50574D38`.
+Only duty address `0x10` is implemented. All undefined addresses, including `0x07`, read zero and ignore writes. The host shall know the fabricated widths from its build profile; there is no capability-discovery register. `DEVICE_ID` is `0x4D39`.
 
 Undefined register addresses shall read as zero.
 
 ## 14.0 Host validity contract
 
-To minimise area, the host shall enforce all value ranges, reserved-bit values and state-dependent write/action preconditions in this specification. Unless an explicit behavior is defined otherwise, violating these requirements shall have unspecified functional results: hardware need not reject, clamp, queue, report an error or preserve configuration. No range validators, action-conflict decoder or shadow-write locks are required. Reset, project-disable output isolation, hardware bypass and detected PLL-fault recovery shall remain effective regardless of invalid host accesses.
+To minimise area, the host shall enforce all value ranges, reserved-bit values and state-dependent preconditions in this specification. Unless explicit behavior is defined otherwise, violating these requirements shall have unspecified functional results: hardware need not reject, clamp, report an error or preserve configuration. Reset, project-disable output isolation, hardware bypass and detected PLL-fault recovery shall remain effective regardless of invalid host accesses.
 
-The host shall not write undefined or read-only addresses. Such writes need not be detected. Undefined addresses and `CMD` shall read zero. Reserved read bits shall be zero. Unused upper duty-register bits retain the explicit ignore-on-write behavior of Section 6.2; other reserved write bits shall be zero, including period bits above `PWM_WIDTH`.
+Undefined and read-only addresses shall ignore writes. Undefined addresses and `CMD` shall read zero. Reserved read bits shall be zero. Unused upper duty-register bits retain the explicit ignore-on-write behavior of Section 6.2; other reserved write bits shall be zero, including period bits above `PWM_WIDTH`. A `DUTY` write shall be legal at any time after reference-domain reset release, including startup, clock acquisition and outstanding transfers; the host shall not wait for an internal transfer.
 
 `CONFIG_ERROR` shall be reserved for optional diagnostics and may be tied low. No invalid host access is required to set it. Hardware shall not depend on host error polling for safety.
 
@@ -933,15 +877,15 @@ Address: `0x01`
 
 | Bit | Name | Description |
 |---:|---|---|
-| 0 | `RUNNING` | PWM startup acknowledged; actual running status, not requested enable |
+| 0 | `RUNNING` | PWM running indication synchronized to the reference domain, not requested enable |
 | 1 | `PLL_LOCKED` | PLL lock qualified |
 | 2 | `BYPASS_ACTIVE` | Reference clock selected |
-| 3 | `COMMIT_PENDING` | Enable-start or COMMIT transfer awaiting acknowledgement |
+| 3 | Reserved | Read as zero; no host-visible transfer-pending flag |
 | 4 | `PLL_FAULT` | Sticky PLL failure flag |
 | 5 | `CONFIG_ERROR` | Optional sticky diagnostic; may read zero |
 | 6 | `CLOCK_BUSY` | Clock transition or acquisition |
 | 7 | `FORCE_BYPASS` | Hardware bypass status from `PLL_FORCE_BYPASS` |
-| 31:8 | Reserved | Read as zero |
+| 15:8 | Reserved | Read as zero |
 
 ## 14.2 `CMD`
 
@@ -949,13 +893,10 @@ Address: `0x02`
 
 | Bit | Name | Description |
 |---:|---|---|
-| 0 | `COMMIT` | Apply shadow configuration at rollover while running |
-| 1 | `CLEAR_ERRORS` | Clear sticky error flags |
-| 31:2 | Reserved | Write zero |
+| 0 | `CLEAR_ERRORS` | Clear sticky error flags |
+| 15:1 | Reserved | Write zero |
 
-These are write-one actions, not stored state; reads shall return zero. The host shall assert exactly one action bit per transaction, or write zero for no action, and shall write reserved bits as zero. No action queue is required.
-
-Before `COMMIT`, the host shall observe `CONFIG.EN=1`, `RUNNING=1`, `COMMIT_PENDING=0` and `CLOCK_BUSY=0`. A `COMMIT` while stopped shall not start PWM or apply shadows. Other unsupported action/state combinations have the unspecified results defined in Section 14.0. A legal `COMMIT` shall preserve dither phase and apply the full shadow bank at the next PWM rollover.
+Bit zero is a write-one action, not stored state; reads shall return zero. Writing zero shall perform no action. No explicit duty-apply action exists.
 
 `CLEAR_ERRORS` shall clear sticky diagnostics only, without retrying the PLL or changing configuration. A fault detected in the same reference cycle shall win over clearing its flag.
 
@@ -968,70 +909,51 @@ Address: `0x03`
 | 0 | `EN` | Requested PWM enable; rising edge starts, falling edge stops |
 | 1 | `CLK_MONITOR_EN` | Enable selected-clock monitor output |
 | 3:2 | `CLK_SEL` | `00`: reference bypass; `01`: PLL ×2; `10`: PLL ×4; `11`: PLL ×8 |
-| 31:4 | Reserved | Write zero |
+| 15:4 | Reserved | Write zero |
 
 Reset value is zero: PWM disabled, monitor disabled and reference bypass selected.
 
-| Value | Configuration |
-|---|---|
-| `0x00` | Stopped, reference bypass |
-| `0x01` | Enable PWM in reference bypass |
-| `0x04` | Stopped, PLL ×2 requested |
-| `0x08` | Stopped, PLL ×4 requested |
-| `0x0C` | Stopped, PLL ×8 requested |
-| `0x0E` | Stopped, PLL ×8 with clock monitor |
-| `0x0F` | Enable PWM at PLL ×8 with clock monitor |
+`EN` shall read back the stored requested state, not `STATUS.RUNNING`. Before setting `EN` from zero to one, the host shall observe `RUNNING=0` and `CLOCK_BUSY=0` and respect the stop settling interval below. Clock-selection and monitor fields shall be unchanged in that write.
 
-`EN` shall read back the stored requested state, not `STATUS.RUNNING`. Before setting `EN` from zero to one, the host shall observe `RUNNING=0`, `COMMIT_PENDING=0` and `CLOCK_BUSY=0` and respect the stop settling interval below. Clock-selection and monitor fields shall be unchanged in that write.
+An accepted rising edge shall release the stopped-state PWM reset through its reset synchronizer and transfer the stopped-state period and duty using an internal held-data handshake. The first period shall use counter zero, dither phase zero and the startup configuration. The PWM-domain running indication shall be synchronized back to the reference domain as `RUNNING`, independently of transfer acknowledgements. Outputs may begin before the host observes `RUNNING=1`; during startup `EN=1` can coexist with `RUNNING=0`. Duty writes during this interval remain legal and shall be delivered automatically without modifying the held startup payload.
 
-An accepted rising edge shall set `COMMIT_PENDING` in the reference domain, release the stopped-state PWM reset through its reset synchronizer, and transfer all shadow configuration using the same handshake as `COMMIT`. The first period shall use counter zero, dither phase zero and the new configuration. On the returned acknowledgement, the reference domain shall clear `COMMIT_PENDING` and set `RUNNING`. Outputs may begin before the host observes `RUNNING=1`; during startup `EN=1` can coexist with `RUNNING=0`.
+Rewriting `EN=1` when already one shall not restart PWM, reset phase or trigger a configuration transfer. Rewriting `EN=0` when already zero shall not create another stop edge.
 
-Rewriting `EN=1` when already one shall not restart PWM, reset phase or apply shadows. Rewriting `EN=0` when already zero shall not create another stop edge.
+Clearing `EN` from one to zero shall be permitted while running or during startup, including an outstanding transfer. It shall force outputs low, clear reference-domain `RUNNING`, and assert a held PWM-domain reset without waiting for a PWM-clock edge. It shall reset both sides of the configuration handshake, including request/acknowledgement synchronizers, and preserve all requested configuration, including the latest duty. The PWM domain shall remain reset until a subsequent legal enable rising edge; its active bank need not be preserved. An update already applied before stopping need not be rolled back: outputs are isolated and the next enable rising edge reloads requested configuration. No stale transfer may survive into the next start.
 
-Clearing `EN` from one to zero shall be permitted while running or during startup, including a pending transfer. It shall force outputs low, clear reference-domain `RUNNING` and `COMMIT_PENDING`, and assert a held PWM-domain reset without waiting for a PWM-clock edge. It shall reset both sides of the configuration handshake, including request/acknowledgement synchronizers, and preserve all shadow configuration. The PWM domain shall remain reset until a subsequent legal enable rising edge; its active bank need not be preserved. A commit already applied before stopping need not be rolled back: outputs are isolated and the next enable rising edge reloads shadows. No stale transfer may survive into the next start.
+The host shall allow at least four reference-clock cycles after the falling edge takes effect and wait for `CLOCK_BUSY=0` before changing period, clock/monitor fields or re-enabling. Duty writes need not wait. Clearing `EN` shall not cancel PLL acquisition or change clock selection. Fault recovery and hardware bypass shall use the same held-reset cancellation mechanism, additionally performing their clock transition and clearing stored `EN`.
 
-The host shall allow at least four reference-clock cycles after the falling edge takes effect and wait for `CLOCK_BUSY=0` before configuration writes or re-enabling. Clearing `EN` shall not cancel PLL acquisition or change clock selection. Fault recovery and hardware bypass shall use the same held-reset cancellation mechanism, additionally performing their clock transition and clearing stored `EN`.
+Changing either `CLK_SEL` or `CLK_MONITOR_EN` shall require that the device was already stopped before the write: stored `EN=0`, `RUNNING=0`, `CLOCK_BUSY=0`, and the stop settling interval complete. The write shall keep `EN=0`. Combining a falling enable edge with a clock/monitor change is not legal; use a separate write after settling. Combining a clock/monitor change with an enable rising edge is likewise not legal. Illegal combined, running or busy clock/monitor-change writes shall be ignored rather than partly applying their enable or clock fields.
 
-Changing either `CLK_SEL` or `CLK_MONITOR_EN` shall require that the device was already stopped before the write: stored `EN=0`, `RUNNING=0`, `COMMIT_PENDING=0`, `CLOCK_BUSY=0`, and the stop settling interval complete. The write shall keep `EN=0`. Combining a falling enable edge with a clock/monitor change is not legal; use a separate write after settling. Combining a clock/monitor change with an enable rising edge is likewise not legal. Illegal combined, running or busy clock/monitor-change writes shall be ignored rather than partly applying their enable or clock fields.
-
-Writing unchanged clock and monitor fields shall be legal while running, including a normal enable-clear write; it shall not start acquisition or a clock transition. A write also leaving `EN` unchanged shall not initiate a transfer, even if another transfer is pending.
+Writing unchanged clock and monitor fields shall be legal while running, including a normal enable-clear write; it shall not start acquisition or a clock transition. A write also leaving `EN` unchanged shall not restart PWM or initiate an additional transfer.
 
 A legal clock/monitor change shall assert `CLOCK_BUSY` and perform a clock transition, including PLL reacquisition when PLL operation is selected. It shall clear only after qualified source selection or completed fault recovery to bypass. The host shall inspect `BYPASS_ACTIVE` and `PLL_FAULT` to distinguish those outcomes. PLL lock shall read zero in bypass. All legal clock/monitor changes shall leave PWM stopped. While `PLL_FORCE_BYPASS=1`, the host shall select bypass only.
 
-From issuing an enable rising edge or `COMMIT` until observing `COMMIT_PENDING=0`, the host shall not write shadows or issue another transfer. Unless startup is cancelled, it shall also wait for `RUNNING=1` before writing shadows again. Shadow writes shall require `CLOCK_BUSY=0` and shall respect the stop settling interval. Shadow reads, status/configuration reads, `CLEAR_ERRORS` and clearing `EN` remain permitted; no hardware shadow-write interlock is required.
+No host-visible pending flag or wait sequence shall govern duty writes. Reads return the requested duty, not a timestamp or acknowledgement of its application. `STATUS.RUNNING` reports synchronized PWM operation; it shall not indicate completion of each brightness update.
 
 Reset/project disable shall have priority over all other actions; detected PLL faults and a new hardware bypass assertion shall have priority over host accesses, and a falling `EN` edge shall have priority over simultaneous transfer completion. A continuously asserted `PLL_FORCE_BYPASS` shall still permit an enable rising edge and PWM operation on the reference clock after recovery.
 
-## 14.4 `PERIOD_SHADOW`
+## 14.4 `PERIOD`
 
 Address: `0x04`
 
-Defines the next active global counter terminal value.
+Defines the requested global counter terminal value.
 
 \[
-P = PERIOD\_SHADOW + 1
+P = PERIOD + 1
 \]
 
-All values representable by the implemented counter width shall be supported. The value shall take effect on an enable rising edge or a running `COMMIT`.
+All values representable by the implemented counter width shall be supported. Upper bits above `PWM_WIDTH` shall be written as zero and read as zero. Writes shall be accepted only while stopped (`CONFIG.EN=0` and `RUNNING=0`), after the stop settling interval and with `CLOCK_BUSY=0`. Writes during startup or running shall be ignored and shall not change readback or the active period. The accepted value shall take effect on the next enable rising edge.
 
-## 14.5 `DITHER_CONFIG_SHADOW`
+## 14.5 Reserved address `0x07`
 
-Address: `0x07`
+Address `0x07` is undefined, reads zero and ignores writes. Fractional width shall be fixed by the build's `FRAC_WIDTH`; no dither-configuration register exists.
 
-| Bits | Name | Description |
-|---|---|---|
-| 3:0 | `DITHER_DEPTH` | Number of enabled fractional bits |
-| 31:4 | Reserved | Write zero |
-
-A dither depth of zero shall disable fractional PWM. The host shall request a depth in `0..FRAC_WIDTH`. Unsupported settings have the unspecified results defined in Section 14.0.
-
-Dither configuration shall take effect on an enable rising edge or a running `COMMIT`.
-
-## 14.6 Duty-cycle register
+## 14.6 `DUTY`
 
 Address: `0x10`
 
-Only address `0x10` is implemented. Addresses `0x11–0x17` read zero and ignore writes.
+Only address `0x10` is implemented. Other duty-like addresses, including `0x11–0x17`, read zero and ignore writes.
 
 The duty register shall use the fixed-point representation defined in Section 6, except for the full-on sentinel in Section 8.4.
 
@@ -1040,10 +962,12 @@ For the 12+3 physical-build profile:
 ```text
 Bits 14:3 = Integer duty count
 Bits  2:0 = Fractional duty count
-Bits 31:15 = Reserved; ignored on writes, read zero
+Bit    15 = Reserved; ignored on writes, read zero
 ```
 
-`0x00007FFF` shall request continuously high output independently of dither depth. For another build, the host shall use all ones across that build's implemented duty width. The shadow value shall take effect on an enable rising edge or a running `COMMIT`.
+`0x7FFF` shall request continuously high output. For another build, the host shall use all ones across that build's implemented duty width. Every implemented fractional bit shall always be used.
+
+Writes shall update the requested value at any time, including startup or an outstanding internal transfer. Reads shall return that latest requested value. While stopped, it shall be used on the next start; while running, it shall automatically become active after safe transfer at a PWM rollover, preserving dither phase. Intermediate writes may be coalesced, but the latest value shall not be lost when writes stop.
 
 # 15. Clock-domain crossing
 
@@ -1052,10 +976,10 @@ Bits 31:15 = Reserved; ignored on writes, read zero
 The reference clock domain shall contain:
 
 - SPI interface.
-- Shadow registers.
+- Requested period and duty registers.
+- Held transfer payload and request logic.
 - PLL supervisory logic.
 - Clock manager.
-- Commit request logic.
 - Configuration and error status.
 
 ## 15.2 PWM clock domain
@@ -1067,21 +991,21 @@ The PWM clock domain shall contain:
 - Active register bank.
 - Fractional comparison logic.
 - PWM output registers.
-- Commit acknowledgement logic.
+- Transfer acknowledgement logic.
 
 ## 15.3 Configuration transfer
 
 A bundled-data clock-domain crossing mechanism shall be used.
 
-The host shall keep the shadow registers stable from an enable rising edge or `COMMIT` until the acknowledgement has returned, unless clearing `EN`, hardware bypass or a fault cancels the transfer. Hardware need not enforce this prohibition.
+Hardware shall snapshot a transfer payload from requested configuration and keep that payload stable until acknowledgement or cancellation. The latest requested duty shall remain independently writable throughout this interval. Hardware shall deliver any newer duty automatically after the outstanding transfer is consumed; no host-visible pending state, write lock or software acknowledgement shall be required.
 
-The commit request and acknowledgement shall cross their respective clock domains through synchronizers.
+The transfer request and acknowledgement shall cross their respective clock domains through synchronizers. Acknowledgement shall indicate receipt in the PWM domain, not application at rollover. `RUNNING` shall cross independently as synchronized operating status.
 
 Individual synchronizers shall not be required for every bit of the configuration register bank.
 
-Timing constraints shall ensure that the bundled data has settled before the active register bank samples it.
+Timing constraints shall ensure that the bundled data has settled before the PWM domain samples it. Capture shall occur two PWM clock intervals after the first request synchronizer stage samples the request. The bundled-data maximum delay shall be at most one minimum supported reference/PWM clock period, leaving one period of insertion reserve. The PWM domain shall retain the latest safely received duty until it can be applied at rollover, without disturbing the current period.
 
-Both sides of the handshake, including their synchronizers, shall share the held-reset cancellation procedure in Section 14.3 for an enable falling edge, clock transitions and fault recovery. Cancellation shall not require an acknowledgement from a failed clock. Shadow data shall not be sampled again until a subsequent legal enable rising edge.
+Both sides of the handshake, including their synchronizers, shall share the held-reset cancellation procedure in Section 14.3 for an enable falling edge, clock transitions and fault recovery. Cancellation shall not require an acknowledgement from a failed clock. The next legal enable rising edge shall restart from the retained latest requested configuration; cancelled payloads shall not leak into a later run.
 
 A failed PLL shall not cause the SPI interface or host configuration sequence to remain permanently blocked.
 
@@ -1120,7 +1044,6 @@ def brightness_to_pwm(
     period,
     pwm_width=12,
     fractional_width=3,
-    dither_depth=3,
     gamma=2.2
 ):
     brightness = max(0.0, min(1.0, brightness))
@@ -1129,67 +1052,40 @@ def brightness_to_pwm(
     if brightness == 1.0:
         return full_on
 
-    levels = period * (1 << dither_depth)
-
+    levels = period * (1 << fractional_width)
     quantised = round(brightness ** gamma * levels)
-
-    if quantised >= levels:
-        return full_on
-
-    value = quantised << (
-        fractional_width - dither_depth
-    )
-
-    return min(value, full_on)
+    return min(quantised, full_on)
 ```
 
-The returned value is the duty register value, including its all-ones full-on sentinel. `period` is the number of ticks, `PERIOD_SHADOW + 1`; `dither_depth` must be in `0..fractional_width`.
+The returned value is the duty register value, including its all-ones full-on sentinel. `period` is the number of ticks, `PERIOD + 1`. The host shall use its build's fixed `fractional_width` and `pwm_width`; their sum shall not exceed 16.
 
 The host should use a calibrated optical transfer function instead of a simple gamma curve where accurate low-brightness performance is required.
 
 ## 16.3 Low-brightness example
 
-This numerical example is for a **wider 16+4 parameterization**, not the
-12+3 tile. Assume:
+This numerical example uses the default 12+3 build in reference bypass:
 
 ```text
 Reference clock:       4 MHz
-PLL multiplier:       x8
-PWM clock:             32 MHz
-PWM frequency:         4 kHz
-Ticks per period:      8,000
-Fractional depth:      4
-Brightness intervals:  128,000
+PWM clock:             4 MHz
+PWM frequency:         2 kHz
+Ticks per period:      2,000
+Fractional width:      3
+Brightness intervals:  16,000
 ```
 
-The minimum nonzero average duty cycle is:
+The minimum nonzero average duty cycle is `1 / 16000`, or `0.00625%`.
 
-\[
-D_{MIN} = \frac{1}{128000}
-\]
+| Duty register | Average pulse width | Physical pulse pattern |
+|---:|---:|---|
+| `0x0000` | 0 ns | No pulses |
+| `0x0001` | 31.25 ns | One 250 ns pulse per eight periods |
+| `0x0002` | 62.5 ns | Two 250 ns pulses per eight periods |
+| `0x0004` | 125 ns | One 250 ns pulse every other period |
+| `0x0008` | 250 ns | One 250 ns pulse every period |
+| `0x7FFF` | Continuous | Full-on sentinel |
 
-\[
-D_{MIN} = 0.00078125\%
-\]
-
-Assuming gamma 2.2 and a linear optical response to pulse energy:
-
-| Requested perceived brightness | Duty register | Average pulse width |
-|---:|---:|---:|
-| 0% | 0 | 0 ns |
-| 0.5% | 1 | 1.953125 ns |
-| 1% | 5 | 9.765625 ns |
-| 2% | 23 | 44.921875 ns |
-| 5% | 176 | 343.75 ns |
-| 10% | 808 | 1.578125 µs |
-| 25% | 6,063 | 11.841797 µs |
-| 50% | 27,858 | 54.410156 µs |
-| 75% | 67,974 | 132.761719 µs |
-| 100% | `0x000FFFFF` (full-on sentinel) | Continuous |
-
-Pulse widths below 31.25 ns in this table are time-averaged values, not actual generated physical pulses.
-
-For example, a 1.953125 ns average pulse width is generated using one physical 31.25 ns pulse every 16 PWM periods.
+Pulse widths below 250 ns in this table are time-averaged values, not actual generated physical pulses. Apply the host's calibrated gamma curve before converting perceived brightness to these linear duty values.
 
 # 17. Recommended operating profiles
 
@@ -1216,12 +1112,11 @@ PWM counter       = 0
 Dither counter    = 0
 Duty registers    = 0
 Period registers  = min(255, 2^PWM_WIDTH - 1)
-Dither depth      = 0
+Fractional width  = FRAC_WIDTH (fixed; all fractional bits used)
 PLL enabled       = 0
 PLL bypass        = 1
 PLL lock          = 0
 PLL fault         = 0
-Commit pending    = 0
 Requested EN      = 0
 Clock monitor     = 0
 ```
@@ -1234,37 +1129,26 @@ Reset assertion shall not require an operational PLL clock.
 
 Reset deassertion shall be synchronised independently within each clock domain.
 
-The same reset behavior shall apply while `ena=0`. An ordinary enable falling edge and clock recovery shall reset only PWM/transfer state and retain the reference-domain shadow bank, as specified in Section 14.3.
+The same reset behavior shall apply while `ena=0`. An ordinary enable falling edge and clock recovery shall reset only PWM/transfer state and retain the reference-domain requested configuration, as specified in Section 14.3.
 
 # 19. Silicon area optimisation
 
 ## 19.1 Principal register count
 
-The principal PWM storage requirements are:
+The principal PWM storage shall include:
 
 ```text
 Global PWM counter:         W
 Active period register:     W
-Shadow period register:     W
+Requested period register:  W
 Active duty register:       W + F
-Shadow duty register:       W + F
+Requested duty register:    W + F
 Global dither counter:      F
 ```
 
-Where:
+Here, `W` is the physical counter width and `F` is the fixed fractional width.
 
-- \(W\) is the physical counter width.
-- \(F\) is the fractional duty width.
-
-The total principal register count is:
-
-\[
-N_{FF} = 5W + 3F
-\]
-
-This excludes control registers, output registers, synchronizers, SPI storage and PLL circuitry.
-
-For `PWM_WIDTH=16` and `FRAC_WIDTH=4`, this is 92 principal storage bits.
+The base storage above totals `5W + 3F` bits: 69 bits for the 12+3 profile. This is not the complete register count. Correct autonomous transfer additionally requires held bundled-data payload storage and PWM-domain storage for safely received duty that has not yet become active. Control registers, output registers, synchronizers, SPI storage and PLL circuitry are also excluded.
 
 ## 19.2 Required optimisations
 
@@ -1319,31 +1203,30 @@ A behavioural PLL model shall be provided for functional simulation.
 | Maximum counter value | Correct rollover |
 | Minimum period | Correct one-tick period |
 | Duty exceeds period | Saturation to full duty |
-| Mid-period SPI write | No change to current PWM output |
-| Atomic commit | Duty, period and dither depth update together |
-| Period change | Applied only at rollover or an enable rising edge |
+| Mid-period SPI write | No change to current PWM output; automatic application at a later safe rollover |
+| Latest-duty delivery | Writes during startup/transfers remain legal; after writes cease the latest value becomes active |
+| Period change | Accepted stopped value loads at start; startup/running writes are ignored |
 | Output registration | No unintended narrow glitches |
-| Enable rising edge | Loads all shadows and starts at counter/dither phase zero |
-| Enable falling edge | Stops immediately, cancels pending transfer and retains shadows |
-| Unchanged enabled CONFIG write | No restart, phase reset or implicit shadow application |
-| Full-on sentinel | Continuous high at every dither depth, including zero |
-| CONFIG readback during startup | Requested EN is one before RUNNING acknowledgement |
-| Clock/monitor change | Requires already stopped, settled state with no pending transfer or clock busy |
+| Enable rising edge | Loads stopped configuration and starts at counter/dither phase zero |
+| Enable falling edge | Stops immediately, cancels internal transfers and retains latest requested configuration |
+| Unchanged enabled CONFIG write | No restart, phase reset or extra configuration transfer |
+| Full-on sentinel | Continuous high for all legal fixed fractional widths, including zero |
+| CONFIG readback during startup | Requested EN is one before synchronized RUNNING rises |
+| Clock/monitor change | Requires already stopped, settled state with no clock busy |
 
 ## 21.2 Fractional PWM verification
 
 | Test | Expected result |
 |---|---|
-| 1/16 tick | One pulse per 16 periods |
-| 2/16 tick | Two evenly spaced pulses |
-| 4/16 tick | Four evenly spaced pulses |
-| 8/16 tick | Alternating pulse pattern |
-| 15/16 tick | Fifteen pulses per 16 periods |
+| 1/8 tick in default build | One pulse per eight periods |
+| 2/8 tick in default build | Two evenly spaced pulses |
+| 4/8 tick in default build | Alternating pulse pattern |
+| 7/8 tick in default build | Seven pulses per eight periods |
 | 1.25 ticks | Correct one/two-tick distribution |
-| Disabled dithering | Integer PWM only |
-| Reduced dither depth | Correct fractional truncation |
+| Integer-only build (`FRAC_WIDTH=0`) | Integer PWM only |
+| All fractional bits | Every implemented bit contributes without runtime truncation |
 | Dither saturation | No counter overflow |
-| Commit during fade | Dither phase preserved |
+| Automatic updates during fade | Dither phase preserved |
 
 For each supported fractional value other than the full-on sentinel, the accumulated high time over one complete dither sequence shall match the expected fixed-point duty value exactly, subject to full-duty saturation.
 
@@ -1362,7 +1245,7 @@ For each supported fractional value other than the full-on sentinel, the accumul
 | Hardware bypass | Overrides SPI configuration |
 | Clock-source change | Outputs remain safely isolated |
 | SPI during PLL failure | SPI remains functional |
-| Reset during pending commit | No CDC deadlock |
+| Reset during internal transfer | No CDC deadlock or stale update after restart |
 
 ## 21.4 LED application verification
 
@@ -1384,10 +1267,10 @@ Where practical, optical output should be measured using a photodiode to quantif
 
 | Test | Expected result |
 |---|---|
-| Mode-0 SPI access on `uio[3:0]` | Register reads and writes use the mapping in Section 4.4 |
+| Mode-0 SPI access on `uio[3:0]` | One command byte plus 16 data bits; writes require exactly 24 rising edges |
 | SPI deselect, reset or project disable | All `uio_oe` bits are zero, including MISO |
 | SPI select after reset release with the project enabled | `uio_oe` is `0x04`; only MISO is driven |
-| Enable-start/COMMIT and cancellation | Pending is observed over SPI `STATUS[3]`, never on a dedicated pin |
+| Startup, automatic duty delivery and cancellation | `STATUS[3]` remains zero; no host-visible transfer-pending signal |
 | PLL bypass, lock and fault with clock monitor enabled | `PLL_FORCE_BYPASS` is on `ui_in[0]`; lock, fault and monitor are on `uo_out[1]`, `[2]` and `[3]` |
 | Toggle unused inputs | No effect on operation; `uo_out[7:4]` stay low |
 
@@ -1422,8 +1305,8 @@ The controller shall provide:
 - At least a 12-bit physical PWM counter.
 - At least three fractional duty bits.
 - Shared global PWM and dither counters.
-- Double-buffered configuration.
-- Atomic duty updates.
+- Stopped-only period configuration.
+- Automatic, atomic duty updates at safe PWM boundaries with no host pending wait.
 - SPI control and readback.
 - Reliable reference-clock PWM operation.
 - Hardware and software clock bypass.
@@ -1432,20 +1315,20 @@ The controller shall provide:
 Bypass alone is not acceptance of the all-PVT PLL. A release advertised
 for multiplication must additionally satisfy §12 across its specified range.
 
-## 23.2 Wider-profile performance target (not the 1×1 PLL configuration)
+## 23.2 Default-profile performance target
 
 ```text
 PWM channels:          1
-Physical counter:      16 bits
-Fractional duty:       4 bits
-Combined duty width:   20 bits
+Physical counter:      12 bits
+Fractional duty:       3 bits (fixed)
+Combined duty width:   15 bits in a 16-bit SPI payload
 Reference clock:       4 MHz maximum
-PWM clock:             32 MHz maximum
+PWM clock:             16 MHz average in the standard LED profile
 PWM frequency:         4 kHz
-Averaged intervals:    128,000
-Effective resolution:  16.97 bits
-Minimum pulse width:   31.25 ns
-Lowest pulse rate:     250 Hz
+Averaged intervals:    32,000
+Effective resolution:  14.97 bits
+Nominal minimum pulse: 62.5 ns (actual PLL tick widths vary)
+Lowest pulse rate:     500 Hz
 PLL multipliers:       x2, x4, x8
 PLL bypass:            Hardware and software
 Tile allocation:       1x1
@@ -1458,7 +1341,7 @@ The implementation shall follow the following order of priority:
 1. Reliable reference-clock PWM operation.
 2. One reliable LED control channel.
 3. Smooth low-brightness dimming.
-4. Atomic and glitch-free configuration updates.
+4. Automatic and glitch-free duty updates.
 5. Evenly distributed fractional dithering.
 6. Reliable PLL bypass and recovery.
 7. Maximum achievable PWM clock frequency.

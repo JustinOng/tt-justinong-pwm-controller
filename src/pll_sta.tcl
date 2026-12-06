@@ -35,18 +35,18 @@ proc pwm_pll_root {} {
 # Reapply after a corner changes the oscillator clock. These are physical CDC
 # bounds, not synchronous phase checks. A Gray word must settle in less than
 # one source period; reserve half that period plus 0.5 ns for launch-clock skew.
-# Bundled shadows reach the active bank no earlier than three PWM intervals
-# after first-stage request sampling. Bound data+setup to two periods; the
-# extracted proof reserves the remaining period for source/sampler/capture
+# Bundled data reaches the receiving bank two PWM intervals after first-stage
+# request sampling. Bound data+setup to one period; the extracted proof
+# reserves the remaining period for source/sampler/capture
 # clock insertion differences. No ordinary PWM path is cut.
 proc pwm_apply_cdc_bounds {} {
     set period [get_property [get_clocks dco_clk] period]
     set gray_bound [expr {$period / 2.0 - 0.500}]
-    set gray_q [pwm_reg_pins {^pll[.](edge_gray\[[0-5]\]|edge_binary\[6\])$} CLK 7]
+    set gray_q [pwm_reg_pins {^pll[.]edge_gray\[[0-6]\]$} CLK 7]
     set gray_d [pwm_reg_pins {^pll[.]gray_sync1\[[0-6]\]$} D 7]
     set_max_delay $gray_bound -ignore_clock_latency -from $gray_q -to $gray_d
     set_min_delay 0.000 -ignore_clock_latency -from $gray_q -to $gray_d
-    set shadows [pwm_reg_pins {^(core[.])?(period_shadow|duty_shadow.*|depth_shadow)(\[.*)?$} CLK -1]
+    set shadows [pwm_reg_pins {^((core[.])?period_(limit|zero)|duty_transfer|core[.]duty_value)(\[.*)?$} CLK 28]
     if {[llength $shadows] == 0} {error "No bundled-data shadow registers found"}
     set capture_clock pwm_ref_clk
     if {[llength [get_clocks -quiet pwm_dco_clk]]} {set capture_clock pwm_dco_clk}
@@ -56,7 +56,7 @@ proc pwm_apply_cdc_bounds {} {
     set ref_period [get_property [get_clocks ref_clk] period]
     if {$period <= 0 || $ref_period <= 0} {error "Invalid primary CDC clock period"}
     set bundled_period [expr {min($period, $ref_period)}]
-    set_max_delay [expr {2.0 * $bundled_period}] -ignore_clock_latency -from $shadows -to $captures
+    set_max_delay $bundled_period -ignore_clock_latency -from $shadows -to $captures
     set_min_delay 0.000 -ignore_clock_latency -from $shadows -to $captures
 }
 
@@ -69,6 +69,8 @@ proc pwm_apply_clock_exceptions {} {
         -to [pwm_reg_pins {^req_sync\[0\]$} D 1]
     set_false_path -from [pwm_reg_pins {^acknowledge$} CLK 1] \
         -to [pwm_reg_pins {^ack_sync\[0\]$} D 1]
+    set_false_path -from [pwm_reg_pins {^core[.]running$} CLK 1] \
+        -to [pwm_reg_pins {^running_sync\[0\]$} D 1]
     pwm_apply_cdc_bounds
 
     # Mode bits settle during the manager's disabled interval and stay fixed
@@ -114,5 +116,5 @@ proc pwm_apply_clock_exceptions {} {
     # to raw-domain synchronous data and ordinary same-clock paths stay timed.
     set_false_path -to [pwm_reg_pins {^(pwm_reset_sync\[0\]|core[.]rst_n)$} RN 2]
     set_false_path -to [pwm_reg_pins {^pll[.](raw_reset_pipe\[0\]|raw_ready)$} RN 2]
-    set_false_path -to [pwm_reg_pins {^pll[.](edge_binary\[[0-6]\]|edge_gray\[[0-5]\])$} RN 13]
+    set_false_path -to [pwm_reg_pins {^pll[.](edge_parity|edge_gray\[[0-6]\])$} RN 8]
 }

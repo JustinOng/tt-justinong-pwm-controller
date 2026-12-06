@@ -16,7 +16,6 @@ module tt_um_justinong_pwm_controller #(
     input  wire       rst_n
 );
     localparam DUTY_WIDTH = PWM_WIDTH + FRAC_WIDTH;
-    localparam DEPTH_WIDTH = FRAC_WIDTH > 0 ? $clog2(FRAC_WIDTH + 1) : 1;
     localparam [PWM_WIDTH-1:0] RESET_PERIOD =
         {PWM_WIDTH{1'b1}} >> (PWM_WIDTH > 8 ? PWM_WIDTH-8 : 0);
 
@@ -66,8 +65,8 @@ module tt_um_justinong_pwm_controller #(
 
     wire [6:0] address;
     wire write_strobe;
-    wire [31:0] write_data;
-    reg [31:0] read_data;
+    wire [15:0] write_data;
+    reg [15:0] read_data;
     wire miso;
     wire spi_cs_n = uio_in[0];
     // Status uses eight mutable bits even when the PWM datapath is narrower.
@@ -79,18 +78,21 @@ module tt_um_justinong_pwm_controller #(
         .read_data(read_data)
     );
 
-    // Address is stable throughout the 32-bit payload and write strobe.
-    wire [8:0] register_select;
+    // Address is stable throughout the 16-bit payload and write strobe.
+    wire [4:0] register_select;
     genvar decode_index;
-    for (decode_index = 0; decode_index < 9; decode_index = decode_index + 1) begin : g_address
+    for (decode_index = 0; decode_index < 5; decode_index = decode_index + 1) begin : g_address
         assign register_select[decode_index] = address == decode_index[6:0];
     end
     wire duty_select = address == 7'h10;
 
-    reg [PWM_WIDTH-1:0] period_shadow;
+    reg [PWM_WIDTH-1:0] period_limit;
+    reg period_zero;
+    wire [PWM_WIDTH-1:0] period_readback = period_limit + 1'b1;
     reg [DUTY_WIDTH-1:0] duty_shadow;
-    reg [DEPTH_WIDTH-1:0] depth_shadow;
-    reg enabled, running, pending;
+    reg [DUTY_WIDTH-1:0] duty_transfer;
+    reg enabled, pending, duty_dirty;
+    wire running;
     wire pwm;
     wire command_write = write_strobe && register_select[2];
     // Clock fields may change only in a separate, settled stopped write.
@@ -126,7 +128,7 @@ module tt_um_justinong_pwm_controller #(
                 clock_config <= {2'b00, clock_config[1]};
             if (fault_event)
                 pll_fault <= 1;
-            else if (command_write && write_data[1])
+            else if (command_write && write_data[0])
                 pll_fault <= 0;
             if (bypass_asserted || (fault_event &&
                 clock_state != ISOLATE && clock_state != DISABLE)) begin
@@ -176,8 +178,9 @@ module tt_um_justinong_pwm_controller #(
         end
     end
 
-    // Bundled-data toggle handshake. The host holds shadows until the returned
-    // acknowledgement; STOP resets both sides without waiting for PWM clocks.
+    // Latest-wins mailbox: SPI may overwrite duty_shadow at any time.
+    // duty_transfer stays stable until the PWM domain captures it; receipt
+    // acknowledges independently of rollover so received updates can coalesce.
     reg pwm_release, request;
     wire transfer_reset_n = ref_reset_n && pwm_release;
     (* async_reg = "true" *) reg [1:0] pwm_reset_sync;
@@ -190,23 +193,27 @@ module tt_um_justinong_pwm_controller #(
     wire pwm_reset_n = pwm_reset_sync[1];
     (* async_reg = "true" *) reg [1:0] req_sync;
     (* async_reg = "true" *) reg [1:0] ack_sync;
-    reg request_seen, acknowledge, transfer_active;
-    wire core_running, core_pending;
+    reg request_seen, acknowledge;
+    wire core_running;
+    (* async_reg = "true" *) reg [1:0] running_sync;
+    assign running = running_sync[1];
+    always @(posedge clk or negedge transfer_reset_n) begin
+        if (!transfer_reset_n)
+            running_sync <= 0;
+        else
+            running_sync <= {running_sync[0], core_running};
+    end
     wire request_event = req_sync[1] != request_seen;
     always @(posedge pwm_clk or negedge pwm_reset_n) begin
         if (!pwm_reset_n) begin
             req_sync <= 0;
             request_seen <= 0;
             acknowledge <= 0;
-            transfer_active <= 0;
         end else begin
             req_sync <= {req_sync[0], request};
             if (request_event) begin
                 request_seen <= req_sync[1];
-                transfer_active <= 1;
-            end else if (transfer_active && !core_pending) begin
-                acknowledge <= request_seen;
-                transfer_active <= 0;
+                acknowledge <= req_sync[1];
             end
         end
     end
@@ -216,30 +223,44 @@ module tt_um_justinong_pwm_controller #(
         else
             ack_sync <= {ack_sync[0], acknowledge};
     end
+    wire launch_transfer = enable_rise ||
+        (enabled && !pending && duty_dirty);
+    // Every start loads the mailbox before the synchronized request arrives.
+    // Its payload therefore needs no reset or per-bit feedback mux.
+    wire transfer_write_clk;
+    pwm_write_gate transfer_gate(clk, ref_reset_n && !stop && launch_transfer,
+                                 transfer_write_clk);
+    always @(posedge transfer_write_clk)
+        duty_transfer <= duty_shadow;
+    // A write concurrent with launch belongs to the next mailbox snapshot.
+    always @(posedge clk or negedge ref_reset_n) begin
+        if (!ref_reset_n)
+            duty_dirty <= 0;
+        else if (write_strobe && duty_select)
+            duty_dirty <= 1;
+        else if (!stop && launch_transfer)
+            duty_dirty <= 0;
+    end
     always @(posedge clk or negedge ref_reset_n) begin
         if (!ref_reset_n) begin
             pwm_release <= 0;
             request <= 0;
-            running <= 0;
             pending <= 0;
             enabled <= 0;
         end else if (stop) begin
             pwm_release <= 0;
             request <= 0;
-            running <= 0;
             pending <= 0;
             enabled <= 0;
         end else begin
             if (config_write)
                 enabled <= write_data[0];
-            if (enable_rise || (!clock_busy && command_write &&
-                               write_data[0] && enabled)) begin
+            if (launch_transfer) begin
                 pwm_release <= 1;
                 request <= !request;
                 pending <= 1;
             end else if (pending && ack_sync[1] == request) begin
                 pending <= 0;
-                running <= 1;
             end
         end
     end
@@ -249,44 +270,41 @@ module tt_um_justinong_pwm_controller #(
     ) core (
         .clk(pwm_clk), .rst_n(pwm_reset_n),
         .start(request_event && !core_running),
-        .stop(1'b0), .commit(request_event && core_running),
-        .period_shadow(period_shadow), .duty_shadow(duty_shadow),
-        .depth_shadow({{(4-DEPTH_WIDTH){1'b0}}, depth_shadow}),
-        .running(core_running), .pending(core_pending), .pwm(pwm)
+        .stop(1'b0), .update(request_event && core_running),
+        .period_limit(period_limit), .period_zero(period_zero),
+        .duty_value(duty_transfer),
+        .running(core_running), .pwm(pwm)
     );
 
     // The two wide reference banks each share a write strobe. One low-phase
     // latch per bank replaces feedback muxes; reset is independent of clocks.
     wire period_write_clk, duty_write_clk;
-    pwm_write_gate period_gate(clk, write_strobe && register_select[4], period_write_clk);
+    pwm_write_gate period_gate(clk, write_strobe && register_select[4] &&
+        !enabled && !clock_busy, period_write_clk);
     pwm_write_gate duty_gate(clk, write_strobe && duty_select, duty_write_clk);
     always @(posedge period_write_clk or negedge ref_reset_n) begin
-        if (!ref_reset_n) period_shadow <= RESET_PERIOD;
-        else period_shadow <= write_data[PWM_WIDTH-1:0];
+        if (!ref_reset_n) begin
+            period_limit <= RESET_PERIOD - 1'b1;
+            period_zero <= RESET_PERIOD == 0;
+        end else begin
+            period_limit <= write_data[PWM_WIDTH-1:0] - 1'b1;
+            period_zero <= write_data[PWM_WIDTH-1:0] == 0;
+        end
     end
     always @(posedge duty_write_clk or negedge ref_reset_n) begin
         if (!ref_reset_n) duty_shadow <= 0;
         else duty_shadow <= write_data[DUTY_WIDTH-1:0];
     end
 
-    always @(posedge clk or negedge ref_reset_n) begin
-        if (!ref_reset_n) begin
-            depth_shadow <= 0;
-        end else if (write_strobe) begin
-            if (register_select[7])
-                depth_shadow <= write_data[DEPTH_WIDTH-1:0];
-        end
-    end
 
     always @* begin
-        read_data = (32'h50574d38 & {32{register_select[0]}}) |
-            ({24'b0, bypass_sync[1], clock_busy, 1'b0, pll_fault, pending,
+        read_data = (16'h4d39 & {16{register_select[0]}}) |
+            ({8'b0, bypass_sync[1], clock_busy, 1'b0, pll_fault, 1'b0,
               !pll_selected, (pll_locked && pll_selected), running} &
-             {32{register_select[1]}}) |
-            ({28'b0, clock_config, enabled} & {32{register_select[3]}}) |
-            ({{(32-PWM_WIDTH){1'b0}}, period_shadow} & {32{register_select[4]}}) |
-            ({{(32-DEPTH_WIDTH){1'b0}}, depth_shadow} & {32{register_select[7]}}) |
-            ({{(32-DUTY_WIDTH){1'b0}}, duty_shadow} & {32{duty_select}});
+             {16{register_select[1]}}) |
+            ({12'b0, clock_config, enabled} & {16{register_select[3]}}) |
+            ({{(16-PWM_WIDTH){1'b0}}, period_readback} & {16{register_select[4]}}) |
+            ({{(16-DUTY_WIDTH){1'b0}}, duty_shadow} & {16{duty_select}});
     end
 
     // Diagnostic only: blank the selected clock during every transition.

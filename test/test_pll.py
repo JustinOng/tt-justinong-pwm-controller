@@ -2,10 +2,10 @@
 """PLL integration tests using the external SPI and clock-monitor pins."""
 import cocotb
 from cocotb.handle import Force, Release
-from cocotb.triggers import FallingEdge, RisingEdge, ValueChange, Timer, with_timeout
+from cocotb.triggers import FallingEdge, RisingEdge, ValueChange, Timer
 from cocotb.utils import get_sim_time
 
-from test import CLK_MON, PLL_FAULT, PLL_LOCKED, PWM0, cycles, setup
+from test import CLK_MON, PLL_FAULT, PLL_LOCKED, PWM0, capture, check_stream, cycles, setup
 
 
 REFERENCE_NS = (1000, 371.218, 250)  # 1 MHz, off-grid interior, 4 MHz
@@ -97,13 +97,14 @@ async def acquire_and_check(dut, exponent, ref_period_ns):
     assert not status & ((1 << 2) | (1 << 4) | (1 << 6))
     assert int(dut.uo_out.value) & (PLL_LOCKED | PLL_FAULT) == PLL_LOCKED
     await assert_clock_ratio(dut, exponent, ref_period_ns)
-    await dev.configure((4, 0, 2 << dev.frac))
+    period = min(4, 1 << dev.width)
+    await dev.configure((period, (period // 2) << dev.frac))
     await dev.start()
     count = [0]
     watcher = cocotb.start_soon(count_rising_edges(dut.uo_out, count, mask=PWM0))
     await Timer(ref_period_ns * 128, unit="ns")
     watcher.cancel()
-    assert abs(count[0] - ((1 << exponent) * 32)) <= 1
+    assert abs(count[0] - ((1 << exponent) * 128 // period)) <= 1
     assert await dev.read(1) & 0x17 == 0x03
     await dev.stop()
     return dev
@@ -170,6 +171,63 @@ async def pll_busy_keeps_pwm_isolated(dut):
     await dev.stop()
 
 
+@cocotb.test()
+async def duty_overwrites_during_startup_and_held_transfer(dut):
+    """Pause only PWM consumption so SPI can genuinely overwrite a busy CDC."""
+    dev = await setup(dut)
+    project = dut.user_project
+    clock = project.pwm_clk
+    period = min(16, 1 << dev.width)
+    full = (1 << (dev.width + dev.frac)) - 1
+    await dev.configure((period, 0))
+    await FallingEdge(dut.clk)
+    clock.value = Force(0)
+    try:
+        await dev.write(3, 1)
+        assert await dev.read(3) == 1
+        assert await dev.read(1) == 4  # requested EN, not yet RUNNING
+        assert int(project.pending.value), "startup request was not held"
+        await dev.write(4, 0)
+        assert await dev.read(4) == period - 1  # startup PERIOD is ignored
+        for duty in (full, 0, full):
+            await dev.write(0x10, duty)
+            assert await dev.read(0x10) == duty
+            assert int(project.pending.value), "paused clock acknowledged a transfer"
+            assert await dev.read(1) == 4  # no pending bit is exposed
+    finally:
+        clock.value = Release()
+    await dev.start()
+    await cycles(3 * period + 32)
+    assert int(dut.uo_out.value) & PWM0, "latest startup duty was lost"
+
+    # Stall the consumer after a genuine start. The first new duty occupies
+    # the held transfer while subsequent host writes replace the desired duty.
+    await FallingEdge(dut.clk)
+    clock.value = Force(0)
+    latest = (period // 2) << dev.frac if dev.width > 1 else 0
+    try:
+        for duty in (0, full, latest):
+            await dev.write(0x10, duty)
+            assert await dev.read(0x10) == duty
+            assert int(project.pending.value), "held transfer unexpectedly completed"
+            assert await dev.read(1) == 5
+    finally:
+        clock.value = Release()
+    await cycles(3 * period + 32)
+    samples = []
+    worker = cocotb.start_soon(capture(dut, samples))
+    await cycles(4 * period)
+    worker.cancel()
+    if latest:
+        first = next(i for i in range(1, len(samples))
+                     if samples[i] and not samples[i - 1])
+        check_stream(samples[first:], (period, latest), dev)
+        assert len(samples[first:]) >= 3 * period
+    else:
+        assert samples and not any(samples), "latest zero duty was lost"
+    await dev.stop()
+
+
 async def fail_and_recover(dut, stuck_value, before_lock, interrupt_output=False):
     exponent = 1
     ref_period_ns = REFERENCE_NS[1]
@@ -182,22 +240,22 @@ async def fail_and_recover(dut, stuck_value, before_lock, interrupt_output=False
         await dev.write(3, PLL_CONFIG[exponent])
         if not before_lock:
             await wait_for_pll_status(dev, True)
-            await dev.configure((1 << dev.width, dev.frac,
+            await dev.configure((1 << dev.width,
                                  (1 << (dev.width + dev.frac)) - 1))
             await dev.start()
             assert int(dut.uo_out.value) & PWM0
-            await dev.write(0x10, 0)
-            commit = cocotb.start_soon(dev.write(2, 1))
-            # Interrupt a pending COMMIT even in the small-width test profile.
-            await with_timeout(RisingEdge(project.pending), 660 * ref_period_ns, "ns")
+            update = cocotb.start_soon(dev.write(0x10, 0))
+            # Fault while an actual DUTY write is in flight; CMD no longer
+            # controls transfers and receipt need not wait for rollover.
+            await RisingEdge(project.write_strobe)
             clock.value = Force(stuck_value)
-            await commit
+            await update
         failed_status = await wait_for_pll_status(dev, False)
         assert failed_status & (1 << 4)
         assert failed_status & (1 << 2)
-        assert not failed_status & 0x49  # not busy, pending or running
+        assert not failed_status & 0x49  # not busy, reserved or running
         assert int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT) == PLL_FAULT
-        assert await dev.read(0) == 0x50574D38  # SPI survives the failed clock
+        assert await dev.read(0) == 0x4D39  # SPI survives the failed clock
         assert await dev.read(3) == 2  # EN cleared, bypass, monitor retained
     finally:
         clock.value = Release()
@@ -208,7 +266,13 @@ async def fail_and_recover(dut, stuck_value, before_lock, interrupt_output=False
     await dev.start()
     assert int(dut.uo_out.value) & PWM0
     await dev.stop()
-    await dev.write(2, 2)  # sticky fault is cleared only by CLEAR_ERRORS
+    await dev.write(2, 2)  # the old CLEAR_ERRORS bit is now reserved
+    assert await dev.read(1) & (1 << 4)
+    for length in (23, 25, 40):
+        await dev.transfer(2, 1, length=length)
+        assert await dev.read(1) & (1 << 4)
+    await dev.write(2, 1)  # only bit 0 CLEAR_ERRORS clears the sticky fault
+    assert not (await dev.read(1)) & (1 << 4)
     assert await dev.read(2) == 0
     await dev.write(3, PLL_CONFIG[exponent])
     recovered = await wait_for_pll_status(dev, True)
@@ -232,7 +296,7 @@ async def pll_live_out_of_range_faults(dut):
     assert not status & 0x09
     assert int(dut.uo_out.value) & (PWM0 | PLL_LOCKED | PLL_FAULT) == PLL_FAULT
     assert await dev.read(3) == 2  # EN cleared, monitor setting preserved
-    assert await dev.read(0) == 0x50574D38
+    assert await dev.read(0) == 0x4D39
     await dev.start()
     assert int(dut.uo_out.value) & PWM0
     await dev.stop()
@@ -277,7 +341,8 @@ async def pll_fault_during_clock_change_overrides_host_config(dut):
 async def pll_hardware_bypass_while_running(dut):
     ref_period_ns = REFERENCE_NS[1]
     dev = await acquire_and_check(dut, 1, ref_period_ns)
-    await dev.configure((32, 0, (1 << (dev.width + dev.frac)) - 1))
+    await dev.configure((min(32, 1 << dev.width),
+                         (1 << (dev.width + dev.frac)) - 1))
     await dev.start()
     assert int(dut.uo_out.value) & PWM0
     dev.force_bypass(True)

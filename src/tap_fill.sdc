@@ -1,14 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-# Run on the final electrical pass, before normal filler insertion. A regular
-# 39.2 um tap pitch leaves uncovered diffusion next to the wide DDR data flop.
+# Reserve the DDR well tap before global placement. A regular 39.2 um tap
+# pitch leaves uncovered diffusion next to the wide DDR data flop.
 source [file join [file dirname [info script]] pnr.sdc]
-if {[info exists ::env(STEP_ID)] && $::env(STEP_ID) eq "OpenROAD.FillInsertion"} {
+if {[info exists ::env(STEP_ID)] &&
+    $::env(STEP_ID) in {"OpenROAD.GlobalPlacement" "OpenROAD.GlobalPlacementSkipIO" "OpenROAD.FillInsertion"} &&
+    [[ord::get_db_block] findInst pll_word_welltap] eq "NULL"} {
     set block [ord::get_db_block]
     set driver [$block findInst pll.oddr_word_driver]
     set low [$block findInst pll.oddr_low_ff]
     set master [[ord::get_db] findMaster gf180mcu_fd_sc_mcu7t5v0__filltie]
-    # The two facing rows share the well. Detail placement may occupy the
-    # gap next to the mux, so choose the nearest unused legal pair of sites.
+    # The two facing rows share the well. Reserve the nearest unused legal
+    # site before movable cells occupy it; later legalization keeps it locked.
     set width [$master getWidth]
     set height [$master getHeight]
     set pitch [ord::microns_to_dbu 0.56]
@@ -51,5 +53,5 @@ if {[info exists ::env(STEP_ID)] && $::env(STEP_ID) eq "OpenROAD.FillInsertion"}
         if {$supply eq "NULL"} {error "Missing well-tap supply $net"}
         [$tap findITerm $pin] connect $supply
     }
-    puts "Placed DDR well tap at $x $y DBU, without moving routed cells"
+    puts "Reserved DDR well tap at $x $y DBU"
 }

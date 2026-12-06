@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 `default_nettype none
 
-// Selected-clock PWM engine. Shadow data stays stable until acknowledgement.
+// Selected-clock PWM engine. Incoming duty snapshots coalesce until rollover.
 module pwm_core #(
     parameter PWM_WIDTH = 12,
     parameter FRAC_WIDTH = 3
@@ -10,12 +10,11 @@ module pwm_core #(
     input wire rst_n,
     input wire start,
     input wire stop,
-    input wire commit,
-    input wire [PWM_WIDTH-1:0] period_shadow,
-    input wire [PWM_WIDTH+FRAC_WIDTH-1:0] duty_shadow,
-    input wire [3:0] depth_shadow,
+    input wire update,
+    input wire [PWM_WIDTH-1:0] period_limit,
+    input wire period_zero,
+    input wire [PWM_WIDTH+FRAC_WIDTH-1:0] duty_value,
     output reg running,
-    output reg pending,
     output wire pwm
 );
     localparam DUTY_WIDTH = PWM_WIDTH + FRAC_WIDTH;
@@ -23,14 +22,21 @@ module pwm_core #(
     localparam COUNTER_GROUPS = (PWM_WIDTH + 3) / 4;
 
     reg start_pending;
+    reg pending;
+    reg [DUTY_WIDTH-1:0] duty_received;
+    reg integer_nonzero_received;
+    wire receive_clk;
+    pwm_write_gate receive_gate(clk, start || update, receive_clk);
+    // Decode before storage so rollover does not traverse the subtraction
+    // carry prefixes shared by the received duty's integer bits.
+    always @(posedge receive_clk) begin
+        duty_received <= duty_value;
+        integer_nonzero_received <= |duty_value[FRAC_WIDTH +: PWM_WIDTH];
+    end
     reg [PWM_WIDTH-1:0] counter;
     reg at_period_top;
-    // Compare the current count with predecremented thresholds: increment
-    // carry must not feed the period/duty equality trees on every PWM edge.
-    reg [PWM_WIDTH-1:0] period_active;
-    wire [PWM_WIDTH-1:0] period_preceding;
-    assign period_preceding[0] = ~period_shadow[0];
-    reg [PHASE_WIDTH-1:0] fraction_mask_active;
+    // The reference bank stores PERIOD-1 while stopped. Keeping subtraction
+    // before that bank removes it from both the CDC and PWM comparator paths.
     wire [PWM_WIDTH-1:0] next_counter;
     wire [COUNTER_GROUPS-1:0] counter_carry;
     assign counter_carry[0] = 1'b1;
@@ -39,8 +45,7 @@ module pwm_core #(
     generate
         for (counter_bit = 1; counter_bit < PWM_WIDTH;
              counter_bit = counter_bit + 1) begin : g_counter_carry
-            assign period_preceding[counter_bit] =
-                period_shadow[counter_bit] ^ ~(|period_shadow[counter_bit-1:0]);
+            // Predict grouped carry independently of the period comparison.
             if (counter_bit % 4 == 0) begin : g_group_first
                 assign next_counter[counter_bit] =
                     counter[counter_bit] ^ counter_carry[counter_bit/4];
@@ -78,34 +83,23 @@ module pwm_core #(
     wire rollover = at_period_top;
     wire boundary = start_pending || rollover;
     wire load_config = pending && boundary;
-    wire [PHASE_WIDTH-1:0] fraction_mask_shadow;
     wire [PHASE_WIDTH-1:0] next_phase;
     wire [PHASE_WIDTH-1:0] upcoming_phase = start_pending ?
         {PHASE_WIDTH{1'b0}} : next_phase;
-    // Decode depth before bank selection; COMMIT must not feed shift arithmetic.
-    wire [PHASE_WIDTH-1:0] fraction_mask = pending ?
-        fraction_mask_shadow : fraction_mask_active;
 
     generate
         if (FRAC_WIDTH > 0) begin : g_dither
             reg [FRAC_WIDTH-1:0] phase;
-            genvar mask_bit;
-            for (mask_bit = 0; mask_bit < FRAC_WIDTH;
-                 mask_bit = mask_bit + 1) begin : g_mask_decode
-                assign fraction_mask_shadow[mask_bit] =
-                    (depth_shadow > (FRAC_WIDTH - 1 - mask_bit)) &&
-                    (depth_shadow <= FRAC_WIDTH);
-            end
             assign next_phase = phase + 1'b1;
             always @(posedge clk) begin
                 if (stop || start_pending)
                     phase <= 0;
-                else if (rollover)
-                    phase <= next_phase;
+                else
+                    // Put rollover in the carry input, not a feedback mux.
+                    phase <= phase + {{(FRAC_WIDTH-1){1'b0}}, rollover};
             end
         end else begin : g_no_dither
             assign next_phase = 0;
-            assign fraction_mask_shadow = 0;
         end
     endgenerate
 
@@ -121,9 +115,9 @@ module pwm_core #(
         if (stop || (!running && !start_pending))
             at_period_top <= 0;
         else if (boundary)
-            at_period_top <= pending ? (period_shadow == 0) : (&period_active);
+            at_period_top <= period_zero;
         else
-            at_period_top <= counter == period_active;
+            at_period_top <= counter == period_limit;
     end
 
     always @(posedge clk or negedge rst_n) begin
@@ -136,12 +130,8 @@ module pwm_core #(
             pending <= 0;
             start_pending <= 0;
         end else begin
-            if (start) begin
-                pending <= 1;
+            if (start)
                 start_pending <= 1;
-            end else if (commit) begin
-                pending <= 1;
-            end
             if (boundary) begin
                 if (load_config)
                     pending <= 0;
@@ -150,66 +140,60 @@ module pwm_core #(
                     running <= 1;
                 end
             end
+            // A simultaneous arrival and rollover leaves the new snapshot
+            // pending for the next boundary, rather than losing the update.
+            if (start || update)
+                pending <= 1;
         end
     end
 
-    // START always loads the complete active bank before it can affect outputs.
-    // STOP cancels its use, so wide active registers need neither reset nor clear.
-    always @(posedge clk) begin
-        if (load_config && !stop) begin
-            period_active <= period_preceding;
-            fraction_mask_active <= fraction_mask_shadow;
-        end
-    end
 
     reg [DUTY_WIDTH-1:0] duty_active;
     reg full_active;
     reg extra_active;
     reg output_active;
+    wire active_clk;
+    pwm_write_gate active_gate(clk, load_config && !stop, active_clk);
     reg at_threshold;
     wire upcoming_nonzero = pending ?
-        (duty_shadow[FRAC_WIDTH +: PWM_WIDTH] != 0) :
+        integer_nonzero_received :
         !(&duty_active[FRAC_WIDTH +: PWM_WIDTH]);
-    wire full_shadow_value = &duty_shadow;
+    wire full_shadow_value = &duty_received;
     wire upcoming_full = pending ? full_shadow_value : full_active;
     wire [PWM_WIDTH-1:0] integer_duty = duty_active[FRAC_WIDTH +: PWM_WIDTH];
     wire threshold_match = counter == integer_duty;
     wire [PWM_WIDTH-1:0] duty_preceding;
-    assign duty_preceding[0] = ~duty_shadow[FRAC_WIDTH];
+    assign duty_preceding[0] = ~duty_received[FRAC_WIDTH];
     wire upcoming_extra;
     genvar bit_index;
     generate
         for (bit_index = 1; bit_index < PWM_WIDTH;
              bit_index = bit_index + 1) begin : g_duty_preceding
             assign duty_preceding[bit_index] =
-                duty_shadow[FRAC_WIDTH+bit_index] ^
-                ~(|duty_shadow[FRAC_WIDTH +: bit_index]);
+                duty_received[FRAC_WIDTH+bit_index] ^
+                ~(|duty_received[FRAC_WIDTH +: bit_index]);
         end
         if (FRAC_WIDTH > 0) begin : g_fraction
             wire [FRAC_WIDTH-1:0] reversed_phase;
             wire [FRAC_WIDTH-1:0] fraction = pending ?
-                duty_shadow[FRAC_WIDTH-1:0] : duty_active[FRAC_WIDTH-1:0];
+                duty_received[FRAC_WIDTH-1:0] : duty_active[FRAC_WIDTH-1:0];
             for (bit_index = 0; bit_index < FRAC_WIDTH;
                  bit_index = bit_index + 1) begin : g_reverse
                 assign reversed_phase[bit_index] =
                     upcoming_phase[FRAC_WIDTH-1-bit_index];
             end
-            assign upcoming_extra = (fraction & fraction_mask) >
-                (reversed_phase & fraction_mask);
-            always @(posedge clk) begin
-                if (load_config && !stop)
-                    duty_active[FRAC_WIDTH-1:0] <= duty_shadow[FRAC_WIDTH-1:0];
+            assign upcoming_extra = fraction > reversed_phase;
+            always @(posedge active_clk) begin
+                duty_active[FRAC_WIDTH-1:0] <= duty_received[FRAC_WIDTH-1:0];
             end
         end else begin : g_integer_only
             assign upcoming_extra = 1'b0;
         end
     endgenerate
 
-    always @(posedge clk) begin
-        if (load_config && !stop) begin
-            duty_active[FRAC_WIDTH +: PWM_WIDTH] <= duty_preceding;
-            full_active <= full_shadow_value;
-        end
+    always @(posedge active_clk) begin
+        duty_active[FRAC_WIDTH +: PWM_WIDTH] <= duty_preceding;
+        full_active <= full_shadow_value;
     end
 
     // Delay the equality comparator by one tick for a fractional extension.

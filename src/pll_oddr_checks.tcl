@@ -481,8 +481,8 @@ proc pwm_check_oddr {a b enable raw raw_wave ring fixed manager reference lib_pa
     set pll_sinks [pwm_clock_pins $pll]
     unset_case_analysis $select
     set pwm_sinks [pwm_clock_pins $mux]
-    set gray [pwm_reg_pins {^pll[.](edge_binary\[6\]|edge_gray\[[0-5]\])$} CLK 7]
-    set gray_reset [pwm_reg_pins {^pll[.](edge_binary\[[0-6]\]|edge_gray\[[0-5]\])$} RN 13]
+    set gray [pwm_reg_pins {^pll[.]edge_gray\[[0-6]\]$} CLK 7]
+    set gray_reset [pwm_reg_pins {^pll[.](edge_parity|edge_gray\[[0-6]\])$} RN 8]
     set gray_names [lsort [lmap pin $gray_reset {format "%s/CLK" [file dirname [get_full_name $pin]]}]]
     set gray_launch_names [lmap pin $gray {get_full_name $pin}]
     if {$gray_names ne [lsort [lmap pin $pll_sinks {get_full_name $pin}]]} {
@@ -601,7 +601,7 @@ proc pwm_check_oddr {a b enable raw raw_wave ring fixed manager reference lib_pa
     # source insertion variation without consuming a second serial budget.
     pwm_physical_margin gray_launch [expr {$pll_period / 2.0 + 0.500 - ($rise_variation_hi - $rise_variation_lo)}]
     set shadow_late 0.0
-    set shadow [pwm_reg_pins {^(core[.])?(period_shadow|duty_shadow.*|depth_shadow)(\[.*)?$} CLK -1]
+    set shadow [pwm_reg_pins {^((core[.])?period_(limit|zero)|duty_transfer|core[.]duty_value)(\[.*)?$} CLK 28]
     if {![llength $shadow]} {error "Missing bundled-data shadow clocks"}
     foreach pin $shadow {
         set late [lindex [pwm_delay_window $reference $pin rise rise] 1]
@@ -638,7 +638,7 @@ proc pwm_check_oddr {a b enable raw raw_wave ring fixed manager reference lib_pa
             if {$key eq [get_full_name $sampler]} {set request_late $late}
         }
         set period [expr {$selected ? $pll_period : $ref_period}]
-        pwm_physical_margin bundled_capture [expr {3.0 * $period - 2.0 * min($pll_period, $ref_period) + \
+        pwm_physical_margin bundled_capture [expr {2.0 * $period - min($pll_period, $ref_period) + \
             $capture_early - $request_late - $shadow_late}]
     }
     pwm_report_clock_extrema PWM_PLL $pwm_waves

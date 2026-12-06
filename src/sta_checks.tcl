@@ -17,7 +17,8 @@ if {[info exists ::env(_CURRENT_SPEF_BY_CORNER)] && ![namespace exists ::ord]} {
     foreach {launch capture count} {
         {^req_sync\[0\]$} {^req_sync\[1\]$} 1
         {^ack_sync\[0\]$} {^ack_sync\[1\]$} 1
-        {^pll[.](edge_gray\[[0-5]\]|edge_binary\[6\])$} {^pll[.]gray_sync1\[[0-6]\]$} 7
+        {^running_sync\[0\]$} {^running$} 1
+        {^pll[.]edge_gray\[[0-6]\]$} {^pll[.]gray_sync1\[[0-6]\]$} 7
         {^pll[.]gray_sync1\[[0-6]\]$} {^pll[.]gray_sync2\[[0-6]\]$} 7
         {^pll[.]ref_sync1$} {^pll[.]ref_sync2$} 1
         {^pll[.]phase_good_sync1$} {^pll[.]phase_good_sync2$} 1
@@ -42,12 +43,12 @@ if {[info exists ::env(_CURRENT_SPEF_BY_CORNER)] && ![namespace exists ::ord]} {
         [get_full_name [lindex $reset_sinks 0]] ne [get_full_name $reset_capture]} {
         error "Raw reset metastability stage has a load other than its second stage"
     }
-    # These three integrated gates replace data feedback muxes. Each stored
+    # These integrated gates replace data feedback muxes. Each stored
     # bit must remain a ref_clk endpoint; each E pin must retain both native
     # latch-enable checks, not just appear on a clock fanout list.
     set ref [get_clocks ref_clk]
     set ref_regs [lmap p [all_registers -clock $ref -clock_pins] {get_full_name $p}]
-    foreach {gate bits} {period_gate.gate 12 duty_gate.gate 15 spi.data_gate.gate 15} {
+    foreach {gate bits} {period_gate.gate 13 duty_gate.gate 15 transfer_gate.gate 15 spi.data_gate.gate 15} {
         set q [get_pins $gate/Q]
         set e [get_pins $gate/E]
         set sinks [get_fanout -flat -endpoints_only -from $q]
@@ -66,8 +67,29 @@ if {[info exists ::env(_CURRENT_SPEF_BY_CORNER)] && ![namespace exists ::ord]} {
             if {$margin < 0.25} {error "Reference bank enable margin below 0.25 ns: $gate $mode"}
         }
     }
+    foreach clock_name {pwm_ref_clk pwm_dco_clk} {
+        set clock [get_clocks $clock_name]
+        set regs [lmap p [all_registers -clock $clock -clock_pins] {get_full_name $p}]
+        foreach {gate bits} {core.receive_gate.gate 16 core.active_gate.gate 16} {
+            set sinks [get_fanout -flat -endpoints_only -from [get_pins $gate/Q]]
+            if {[llength $sinks] != $bits} {error "Wrong PWM bank size at $gate"}
+            foreach p $sinks {
+                if {[get_full_name $p] ni $regs} {error "Untimed PWM bank clock: [get_full_name $p]"}
+            }
+            foreach mode {min max} {
+                set path [find_timing_paths -from $clock -to [get_pins $gate/E] -path_delay $mode]
+                if {[llength $path] != 1 ||
+                    !([sta::PathEnd_is_check $path] || [sta::PathEnd_is_gated_clock $path])} {
+                    error "Missing $mode PWM bank enable check: $gate $clock_name"
+                }
+                set margin [get_property $path slack]
+                puts "PWM_BANK $corner_name $clock_name $gate $bits $mode $margin"
+                if {$margin < 0.25} {error "PWM bank enable margin below 0.25 ns: $gate $mode"}
+            }
+        }
+    }
     set captures [all_registers -data_pins -clock pwm_dco_clk]
-    foreach source [pwm_reg_pins {^(core[.])?(period_shadow|duty_shadow.*|depth_shadow)(\[.*)?$} CLK -1] {
+    foreach source [pwm_reg_pins {^((core[.])?period_(limit|zero)|duty_transfer|core[.]duty_value)(\[.*)?$} CLK 28] {
         foreach mode {min max} {
             if {[llength [find_timing_paths -from $source -to $captures \
                 -path_delay $mode]] == 0} {
